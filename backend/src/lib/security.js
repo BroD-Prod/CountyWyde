@@ -18,6 +18,18 @@ const ROUTE_LIMITS = {
   "GET:/admin/pending": 30,
   "PATCH:/admin/approve": 30,
   "DELETE:/admin/reject": 30,
+  "GET:/admin/account-requests": 30,
+  "PATCH:/admin/account-requests/approve": 30,
+  "DELETE:/admin/account-requests/reject": 30,
+  "GET:/admin/accounts": 60,
+  "PATCH:/admin/accounts/county": 20,
+  "GET:/admin/security": 30,
+  "DELETE:/admin/security": 20,
+  "GET:/admin/audit-log": 30,
+  "GET:/admin/embed-origins": 30,
+  "POST:/admin/embed-origins": 20,
+  "PATCH:/admin/embed-origins/revoke": 20,
+  "POST:/account/logout": 30,
   "POST:/search": 60,
   "POST:/upload": 30,
   "POST:/account/integrations/api-keys": 10,
@@ -294,8 +306,10 @@ async function inspectResponseForSuspicion(req, statusCode) {
     await addSuspicion(req, 2, "failed_login_attempt");
   }
 
+  // Non-admins (or a disabled/wrong ADMIN_KEY) probing admin endpoints. A
+  // plain 401 is just a signed-out visitor and isn't suspicious by itself.
   if (path.startsWith("/admin/") && statusCode === 403) {
-    await addSuspicion(req, 3, "admin_key_failures");
+    await addSuspicion(req, 3, "admin_access_denied");
   }
 }
 

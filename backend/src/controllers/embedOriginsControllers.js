@@ -5,26 +5,13 @@
 // of truth for both "who can frame the widget" and "what can they search",
 // so onboarding/revoking a partner here takes effect for both immediately.
 require("dotenv").config();
-const crypto = require("crypto");
 const db = require("../lib/db");
 const helperController = require("./helperController");
+const { requireAdmin, logAdminAction } = require("../lib/adminAuth");
 const { isCountyFormatValid, isRegisteredState } = require("../lib/countyRegistry");
 
 const UNIQUE_VIOLATION = "23505";
 
-const ADMIN_KEY = String(process.env.ADMIN_KEY || "").trim();
-
-function isAdminRequest(req) {
-  if (!ADMIN_KEY) return false;
-  const providedKey = req.headers["x-admin-key"] || "";
-
-  if (providedKey.length !== ADMIN_KEY.length) return false;
-
-  return crypto.timingSafeEqual(
-    Buffer.from(providedKey),
-    Buffer.from(ADMIN_KEY),
-  );
-}
 
 function normalizeOrigin(value) {
   try {
@@ -57,12 +44,8 @@ async function getAllowedEmbedOrigins(req, res) {
 }
 
 async function getEmbedOrigins(req, res) {
-  if (!isAdminRequest(req)) {
-    res.statusCode = 403;
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: "Forbidden" }));
-    return;
-  }
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
 
   try {
     const rows = await db
@@ -81,12 +64,8 @@ async function getEmbedOrigins(req, res) {
 }
 
 async function createEmbedOrigin(req, res) {
-  if (!isAdminRequest(req)) {
-    res.statusCode = 403;
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: "Forbidden" }));
-    return;
-  }
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
 
   let body;
   try {
@@ -136,6 +115,11 @@ async function createEmbedOrigin(req, res) {
          RETURNING id, label, origin, state, county, revoked, created_at`,
       )
       .get(label, origin, state, county, Date.now());
+    await logAdminAction(admin, req, "embed_origin.create", origin, {
+      id: Number(row.id),
+      state,
+      county,
+    });
 
     res.statusCode = 201;
     res.setHeader("Content-Type", "application/json");
@@ -158,12 +142,8 @@ async function createEmbedOrigin(req, res) {
 }
 
 async function revokeEmbedOrigin(req, res) {
-  if (!isAdminRequest(req)) {
-    res.statusCode = 403;
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: "Forbidden" }));
-    return;
-  }
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
 
   let body;
   try {
@@ -198,6 +178,7 @@ async function revokeEmbedOrigin(req, res) {
     await db
       .prepare("UPDATE embed_origins SET revoked = TRUE WHERE id = ?")
       .run(id);
+    await logAdminAction(admin, req, "embed_origin.revoke", existing.origin, { id: existing.id });
 
     res.statusCode = 200;
     res.setHeader("Content-Type", "application/json");

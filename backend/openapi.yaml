@@ -390,6 +390,13 @@ paths:
         '401':
           description: 2FA challenge expired or invalid
 
+  /account/logout:
+    post:
+      summary: Sign out (deletes this session and clears the cookie)
+      responses:
+        '200':
+          description: Signed out
+
   /account/session:
     get:
       summary: Return the current authenticated session state
@@ -566,6 +573,7 @@ paths:
     get:
       summary: List pending account approvals
       security:
+        - cookieAuth: []
         - adminKey: []
       responses:
         '200':
@@ -586,6 +594,7 @@ paths:
     get:
       summary: List pending account request submissions
       security:
+        - cookieAuth: []
         - adminKey: []
       responses:
         '200':
@@ -606,6 +615,7 @@ paths:
     patch:
       summary: Approve a pending account request
       security:
+        - cookieAuth: []
         - adminKey: []
       requestBody:
         required: true
@@ -628,6 +638,7 @@ paths:
     delete:
       summary: Reject a pending account request
       security:
+        - cookieAuth: []
         - adminKey: []
       requestBody:
         required: true
@@ -650,6 +661,7 @@ paths:
     patch:
       summary: Approve a pending account
       security:
+        - cookieAuth: []
         - adminKey: []
       requestBody:
         required: true
@@ -672,6 +684,7 @@ paths:
     delete:
       summary: Reject a pending account
       security:
+        - cookieAuth: []
         - adminKey: []
       requestBody:
         required: true
@@ -690,12 +703,65 @@ paths:
         '403':
           description: Forbidden
 
+  /admin/audit-log:
+    get:
+      summary: Recent admin actions, newest first (admin only)
+      security:
+        - cookieAuth: []
+        - adminKey: []
+      parameters:
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+      responses:
+        '200':
+          description: Audit log entries
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  entries:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id:
+                          type: integer
+                        admin:
+                          type: string
+                        via:
+                          type: string
+                          enum: [session, key, cli]
+                        action:
+                          type: string
+                          example: account.approve
+                        target:
+                          type: string
+                          nullable: true
+                        details:
+                          type: object
+                          nullable: true
+                        ip:
+                          type: string
+                          nullable: true
+                        createdAt:
+                          type: integer
+        '401':
+          description: Not signed in, or admin sign-in too old (code admin_reauth_required)
+        '403':
+          description: Not an admin
+
   /admin/accounts:
     get:
       summary: Search accounts by email or county (admin only)
       security:
-        - adminKey: []
         - cookieAuth: []
+        - adminKey: []
       parameters:
         - in: query
           name: q
@@ -714,8 +780,8 @@ paths:
       summary: Move an account to another county (revokes that account's API keys)
       description: County users cannot change their own county; an admin does it here.
       security:
-        - adminKey: []
         - cookieAuth: []
+        - adminKey: []
       requestBody:
         required: true
         content:
@@ -742,6 +808,7 @@ paths:
     get:
       summary: Get current IP security snapshot
       security:
+        - cookieAuth: []
         - adminKey: []
       responses:
         '200':
@@ -749,6 +816,7 @@ paths:
     delete:
       summary: Clear security state for a specific IP or all IPs
       security:
+        - cookieAuth: []
         - adminKey: []
       requestBody:
         required: false
@@ -998,6 +1066,12 @@ components:
       type: apiKey
       in: header
       name: X-Admin-Key
+      description: >-
+        Break-glass only, for server-side scripts. Disabled unless ADMIN_KEY_ENABLED=true and ADMIN_KEY is at
+        least 32 characters; refused on any request that carries an Origin header (i.e. from a browser).
+        Normal admin access is a signed-in account with is_admin. Admin sessions must be younger than
+        ADMIN_SESSION_MAX_AGE_MINUTES (401 code admin_reauth_required), and state-changing admin requests must
+        come from the CountyWyde frontend Origin (403 code bad_origin). Every admin change is audit-logged.
     countyApiKey:
       type: http
       scheme: bearer
