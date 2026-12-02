@@ -20,6 +20,24 @@ Environment variables:
 | `DOCUMENT_MONITOR_ENABLED` | `true` | Set to `false` to stop the scheduled website checks on this instance. |
 | `INTEGRATIONS_ALLOW_PRIVATE_URLS` | `false` | Dev/test only (ignored in production): lets monitored URLs point at localhost. |
 
+## Admin access
+
+The admin page (`/admin`) is for signed-in administrator accounts only. There is no shared admin password in the page.
+
+- **Becoming an admin:** an account is made an admin from the server, with the account's email:
+  `npm run admin:set -- someone@county.gov` (add `false` to remove admin rights, which also signs them out everywhere). On Railway: `railway run --service backend npm run admin:set -- someone@county.gov`.
+- **Signing in:** admins sign in like everyone else (password + emailed code). Admin tools require a sign-in from the last `ADMIN_SESSION_MAX_AGE_MINUTES` (default 240); after that the page asks you to sign in again. Accounts still on a temporary password must change it first.
+- **Requests:** admin changes are only accepted from the CountyWyde frontend's origin (`FRONTEND_ORIGIN`), on top of the `SameSite=Strict` session cookie.
+- **Activity log:** every admin change (approvals, county moves, security resets, embed sites, admin grants) is recorded with who, when and from which IP, and shown at the bottom of the admin page.
+- **Break-glass key:** the old shared `ADMIN_KEY` is **off by default**. For server-side scripts only, set `ADMIN_KEY_ENABLED=true` with an `ADMIN_KEY` of at least 32 characters (e.g. `openssl rand -hex 32`). It is refused from browsers and every use is logged as `via: key`.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `ADMIN_SESSION_MAX_AGE_MINUTES` | `240` | How recent an admin's sign-in must be to use admin tools. |
+| `ADMIN_KEY_ENABLED` | `false` | Turn on the break-glass `X-Admin-Key` header for scripts. |
+| `ADMIN_KEY` | _unset_ | The break-glass key (32+ characters). Ignored unless `ADMIN_KEY_ENABLED=true`. |
+| `FRONTEND_ORIGIN` | _unset_ | Your public frontend URL, e.g. `https://countywyde.com`. Required in production for admin changes and search. |
+
 ## Public frontend URL
 
 Use the public frontend URL, not the backend API endpoint.

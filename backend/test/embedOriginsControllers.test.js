@@ -4,7 +4,11 @@ const assert = require("node:assert/strict");
 const { EventEmitter } = require("node:events");
 
 process.env.GEMINI_API_KEY = "test";
-process.env.ADMIN_KEY = "test-admin-key";
+// These tests drive the endpoints with the break-glass admin key (scripts
+// path); session-based admin access is covered in adminAuth.test.js.
+const TEST_ADMIN_KEY = "test-admin-key-0123456789abcdef0123456789";
+process.env.ADMIN_KEY = TEST_ADMIN_KEY;
+process.env.ADMIN_KEY_ENABLED = "true";
 
 const db = require("../src/lib/db");
 const {
@@ -17,14 +21,17 @@ const {
 function makeReq(headers = {}, bodyObj) {
   const req = new EventEmitter();
   req.headers = headers;
-  if (bodyObj !== undefined) {
-    queueMicrotask(() => {
-      req.emit("data", Buffer.from(JSON.stringify(bodyObj)));
+  // Handlers authenticate (async) before reading the body, so only emit it
+  // once someone is listening.
+  let emitted = false;
+  req.on("newListener", (event) => {
+    if (event !== "end" || emitted) return;
+    emitted = true;
+    setImmediate(() => {
+      if (bodyObj !== undefined) req.emit("data", Buffer.from(JSON.stringify(bodyObj)));
       req.emit("end");
     });
-  } else {
-    queueMicrotask(() => req.emit("end"));
-  }
+  });
   return req;
 }
 
@@ -42,17 +49,21 @@ function makeRes() {
   };
 }
 
-test("embed origin admin endpoints reject requests without a valid admin key", async () => {
+test("embed origin admin endpoints reject requests without admin credentials", async () => {
   const res = makeRes();
   await getEmbedOrigins(makeReq({}), res);
-  assert.equal(res.statusCode, 403);
-  assert.deepEqual(res.body, { error: "Forbidden" });
+  assert.equal(res.statusCode, 401);
+  assert.equal(res.body.code, "admin_login_required");
+
+  const wrongKey = makeRes();
+  await getEmbedOrigins(makeReq({ "x-admin-key": "nope" }), wrongKey);
+  assert.equal(wrongKey.statusCode, 403);
 });
 
 test("createEmbedOrigin validates its payload before touching the database", async () => {
   const res = makeRes();
   await createEmbedOrigin(
-    makeReq({ "x-admin-key": "test-admin-key" }, { label: "Missing fields" }),
+    makeReq({ "x-admin-key": TEST_ADMIN_KEY }, { label: "Missing fields" }),
     res,
   );
   assert.equal(res.statusCode, 400);
@@ -72,7 +83,7 @@ test("createEmbedOrigin creates a row, getEmbedOrigins lists it, and revokeEmbed
   const createRes = makeRes();
   await createEmbedOrigin(
     makeReq(
-      { "x-admin-key": "test-admin-key" },
+      { "x-admin-key": TEST_ADMIN_KEY },
       { label: "Test Partner", origin, state: "IN", county: "Pulaski" },
     ),
     createRes,
@@ -83,7 +94,7 @@ test("createEmbedOrigin creates a row, getEmbedOrigins lists it, and revokeEmbed
   createdId = createRes.body.embedOrigin.id;
 
   const listRes = makeRes();
-  await getEmbedOrigins(makeReq({ "x-admin-key": "test-admin-key" }), listRes);
+  await getEmbedOrigins(makeReq({ "x-admin-key": TEST_ADMIN_KEY }), listRes);
   assert.equal(listRes.statusCode, 200);
   assert.ok(
     listRes.body.embedOrigins.some((row) => row.id === createdId),
@@ -92,7 +103,7 @@ test("createEmbedOrigin creates a row, getEmbedOrigins lists it, and revokeEmbed
 
   const revokeRes = makeRes();
   await revokeEmbedOrigin(
-    makeReq({ "x-admin-key": "test-admin-key" }, { id: createdId }),
+    makeReq({ "x-admin-key": TEST_ADMIN_KEY }, { id: createdId }),
     revokeRes,
   );
   assert.equal(revokeRes.statusCode, 200);
@@ -106,7 +117,7 @@ test("createEmbedOrigin creates a row, getEmbedOrigins lists it, and revokeEmbed
 test("revokeEmbedOrigin returns 404 for an unknown id", async () => {
   const res = makeRes();
   await revokeEmbedOrigin(
-    makeReq({ "x-admin-key": "test-admin-key" }, { id: 999999999 }),
+    makeReq({ "x-admin-key": TEST_ADMIN_KEY }, { id: 999999999 }),
     res,
   );
   assert.equal(res.statusCode, 404);
@@ -116,7 +127,7 @@ test("createEmbedOrigin rejects a state that isn't a recognized state", async ()
   const res = makeRes();
   await createEmbedOrigin(
     makeReq(
-      { "x-admin-key": "test-admin-key" },
+      { "x-admin-key": TEST_ADMIN_KEY },
       {
         label: "Bad State",
         origin: `https://test-embed-badstate-${Date.now()}.example.com`,
@@ -134,7 +145,7 @@ test("createEmbedOrigin rejects a malformed county name", async () => {
   const res = makeRes();
   await createEmbedOrigin(
     makeReq(
-      { "x-admin-key": "test-admin-key" },
+      { "x-admin-key": TEST_ADMIN_KEY },
       {
         label: "Bad County",
         origin: `https://test-embed-badcounty-${Date.now()}.example.com`,
@@ -161,7 +172,7 @@ test("createEmbedOrigin returns 409 when an active row already exists for the or
   const firstRes = makeRes();
   await createEmbedOrigin(
     makeReq(
-      { "x-admin-key": "test-admin-key" },
+      { "x-admin-key": TEST_ADMIN_KEY },
       { label: "First", origin, state: "IN", county: "Pulaski" },
     ),
     firstRes,
@@ -172,7 +183,7 @@ test("createEmbedOrigin returns 409 when an active row already exists for the or
   const secondRes = makeRes();
   await createEmbedOrigin(
     makeReq(
-      { "x-admin-key": "test-admin-key" },
+      { "x-admin-key": TEST_ADMIN_KEY },
       { label: "Second", origin, state: "IN", county: "Marion" },
     ),
     secondRes,

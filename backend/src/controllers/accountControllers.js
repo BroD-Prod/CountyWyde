@@ -4,6 +4,7 @@ const db = require("../lib/db");
 const security = require("../lib/security");
 const { sendTwoFactorEmail, sendPasswordResetEmail } = require("../lib/email");
 const helperController = require("./helperController");
+const { requireAdmin, logAdminAction } = require("../lib/adminAuth");
 const {
   normalizeCounty,
   isCountyFormatValid,
@@ -31,22 +32,6 @@ const CHANGE_PASSWORD_RATE_LIMIT = 20;
 const FORGOT_PASSWORD_RATE_LIMIT = 10;
 const RESET_PASSWORD_RATE_LIMIT = 10;
 const rateWindow = new Map();
-
-async function isAdminRequest(req) {
-  const providedKey = String(req.headers["x-admin-key"] || "");
-  const keyMatches =
-    Boolean(ADMIN_KEY) &&
-    providedKey.length === ADMIN_KEY.length &&
-    crypto.timingSafeEqual(Buffer.from(providedKey), Buffer.from(ADMIN_KEY));
-
-  if (keyMatches) {
-    return true;
-  }
-
-  // Fall back to a signed-in account flagged as admin (see setAdmin.js script).
-  const sessionUser = await helperController.getAuthenticatedUser(req);
-  return Boolean(sessionUser?.is_admin);
-}
 
 function getClientIp(req) {
   return req.socket?.remoteAddress || "unknown";
@@ -1174,12 +1159,8 @@ async function updateAccount(req, res) {
 
 // GET /admin/accounts?q=  — find accounts by email or county (admin only).
 async function adminSearchAccounts(req, res) {
-  if (!(await isAdminRequest(req))) {
-    res.statusCode = 403;
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: "Forbidden" }));
-    return;
-  }
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
 
   try {
     const query = String(
@@ -1231,12 +1212,8 @@ async function adminSearchAccounts(req, res) {
 
 // PATCH /admin/accounts/county  { id, county, state }
 async function adminUpdateAccountCounty(req, res) {
-  if (!(await isAdminRequest(req))) {
-    res.statusCode = 403;
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: "Forbidden" }));
-    return;
-  }
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
 
   try {
     const { id, county, state } = await helperController.parseJsonBody(
@@ -1275,6 +1252,11 @@ async function adminUpdateAccountCounty(req, res) {
     }
 
     await reassignAccountCounty(account.id, selectedCounty, resolvedState.id);
+    await logAdminAction(admin, req, "account.move_county", account.username, {
+      accountId: account.id,
+      county: selectedCounty,
+      state: resolvedState.abbreviation,
+    });
 
     res.statusCode = 200;
     res.setHeader("Content-Type", "application/json");
@@ -1292,15 +1274,10 @@ async function adminUpdateAccountCounty(req, res) {
   }
 }
 
-const ADMIN_KEY = String(process.env.ADMIN_KEY || "").trim();
 
 async function getPendingAccounts(req, res) {
-  if (!(await isAdminRequest(req))) {
-    res.statusCode = 403;
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: "Forbidden" }));
-    return;
-  }
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
   try {
     const rows = await db
       .prepare(
@@ -1322,12 +1299,8 @@ async function getPendingAccounts(req, res) {
 }
 
 async function getPendingAccountRequests(req, res) {
-  if (!(await isAdminRequest(req))) {
-    res.statusCode = 403;
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: "Forbidden" }));
-    return;
-  }
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
 
   try {
     const rows = await db
@@ -1352,12 +1325,8 @@ async function getPendingAccountRequests(req, res) {
 }
 
 async function approveAccountRequest(req, res) {
-  if (!(await isAdminRequest(req))) {
-    res.statusCode = 403;
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: "Forbidden" }));
-    return;
-  }
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
 
   void (async () => {
     try {
@@ -1415,7 +1384,7 @@ async function approveAccountRequest(req, res) {
       const account = await db
         .prepare(
           `INSERT INTO accounts (username, password_hash, county, state_id, approved, must_change_password)
-           VALUES (?, ?, ?, ?, 1, 1)
+           VALUES (?, ?, ?, ?, TRUE, TRUE)
            RETURNING id`,
         )
         .get(
@@ -1435,6 +1404,10 @@ async function approveAccountRequest(req, res) {
         now,
         request.id,
       );
+      await logAdminAction(admin, req, "account_request.approve", normalizedUsername, {
+        requestId: request.id,
+        accountId: account.id,
+      });
 
       res.statusCode = 200;
       res.setHeader("Content-Type", "application/json");
@@ -1457,12 +1430,8 @@ async function approveAccountRequest(req, res) {
 }
 
 async function rejectAccountRequest(req, res) {
-  if (!(await isAdminRequest(req))) {
-    res.statusCode = 403;
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: "Forbidden" }));
-    return;
-  }
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
 
   void (async () => {
     try {
@@ -1494,6 +1463,7 @@ async function rejectAccountRequest(req, res) {
          SET status = 'denied', review_notes = ?, reviewed_at = ?
          WHERE id = ?`,
       ).run(String(reviewNotes || "").trim() || null, Date.now(), request.id);
+      await logAdminAction(admin, req, "account_request.deny", null, { requestId: request.id });
 
       res.statusCode = 200;
       res.setHeader("Content-Type", "application/json");
@@ -1507,12 +1477,8 @@ async function rejectAccountRequest(req, res) {
 }
 
 async function approveAccount(req, res) {
-  if (!(await isAdminRequest(req))) {
-    res.statusCode = 403;
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: "Forbidden" }));
-    return;
-  }
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
   let body = "";
   req.on("data", (chunk) => {
     body += chunk.toString();
@@ -1536,6 +1502,7 @@ async function approveAccount(req, res) {
         return;
       }
       await db.prepare("UPDATE accounts SET approved = TRUE WHERE id = ?").run(id);
+      await logAdminAction(admin, req, "account.approve", account.username, { accountId: account.id });
       res.statusCode = 200;
       res.setHeader("Content-Type", "application/json");
       res.end(JSON.stringify({ message: `Approved ${account.username}` }));
@@ -1548,12 +1515,8 @@ async function approveAccount(req, res) {
 }
 
 async function rejectAccount(req, res) {
-  if (!(await isAdminRequest(req))) {
-    res.statusCode = 403;
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: "Forbidden" }));
-    return;
-  }
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
   let body = "";
   req.on("data", (chunk) => {
     body += chunk.toString();
@@ -1580,6 +1543,7 @@ async function rejectAccount(req, res) {
       }
       await db.prepare("DELETE FROM sessions WHERE user_id = ?").run(id);
       await db.prepare("DELETE FROM accounts WHERE id = ?").run(id);
+      await logAdminAction(admin, req, "account.reject", account.username, { accountId: account.id });
       res.statusCode = 200;
       res.setHeader("Content-Type", "application/json");
       res.end(
@@ -1594,12 +1558,8 @@ async function rejectAccount(req, res) {
 }
 
 async function getSecurityOverview(req, res) {
-  if (!(await isAdminRequest(req))) {
-    res.statusCode = 403;
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: "Forbidden" }));
-    return;
-  }
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
 
   try {
     const snapshot = await security.getSecuritySnapshot(200);
@@ -1614,12 +1574,8 @@ async function getSecurityOverview(req, res) {
 }
 
 async function clearSecurityState(req, res) {
-  if (!(await isAdminRequest(req))) {
-    res.statusCode = 403;
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: "Forbidden" }));
-    return;
-  }
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
 
   try {
     const body = await helperController.parseJsonBody(req, MAX_JSON_BYTES);
@@ -1628,6 +1584,7 @@ async function clearSecurityState(req, res) {
     const cleared = ip
       ? await security.clearSecurityForIp(ip)
       : await security.clearAllSecurityState();
+    await logAdminAction(admin, req, ip ? "security.clear_ip" : "security.clear_all", ip || null, null);
 
     res.statusCode = 200;
     res.setHeader("Content-Type", "application/json");
@@ -1641,7 +1598,62 @@ async function clearSecurityState(req, res) {
   }
 }
 
+// GET /admin/audit-log?limit=  — most recent admin actions, newest first.
+async function getAdminAuditLog(req, res) {
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
+
+  try {
+    const requested = Number(new URL(req.url, "http://localhost").searchParams.get("limit"));
+    const limit = Number.isInteger(requested) && requested > 0 ? Math.min(requested, 200) : 50;
+    const rows = await db
+      .prepare(
+        `SELECT id, admin_username, via, action, target, details, ip, created_at
+           FROM admin_audit_log
+          ORDER BY created_at DESC, id DESC
+          LIMIT ?`,
+      )
+      .all(limit);
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "application/json");
+    res.end(
+      JSON.stringify({
+        entries: rows.map((row) => ({
+          id: Number(row.id),
+          admin: row.admin_username,
+          via: row.via,
+          action: row.action,
+          target: row.target,
+          details: row.details ? JSON.parse(row.details) : null,
+          ip: row.ip,
+          createdAt: Number(row.created_at),
+        })),
+      }),
+    );
+  } catch {
+    res.statusCode = 500;
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ error: "Failed to load audit log" }));
+  }
+}
+
+// POST /account/logout  — end this browser's session.
+async function logout(req, res) {
+  const token = helperController.parseCookies(req.headers.cookie).session_token;
+  if (token) {
+    await db
+      .prepare("DELETE FROM sessions WHERE token = ?")
+      .run(helperController.hashToken(token));
+  }
+  res.setHeader("Set-Cookie", buildClearSessionCookie());
+  res.statusCode = 200;
+  res.setHeader("Content-Type", "application/json");
+  res.end(JSON.stringify({ message: "Signed out" }));
+}
+
 module.exports = {
+  logout,
+  getAdminAuditLog,
   login,
   verifyTwoFactor,
   resendTwoFactor,

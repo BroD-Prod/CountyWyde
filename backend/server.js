@@ -26,6 +26,8 @@ const {
   updateAccount,
   adminUpdateAccountCounty,
   adminSearchAccounts,
+  logout,
+  getAdminAuditLog,
   changePassword,
   requestPasswordReset,
   resetPasswordWithToken,
@@ -74,16 +76,7 @@ const { startDocumentMonitor } = require("./src/lib/sourceCrawler");
 
 const hostname = process.env.HOSTNAME || "127.0.0.1";
 const port = Number(process.env.PORT || 1337);
-const configuredFrontendOrigin = String(
-  process.env.FRONTEND_ORIGIN || process.env.ALLOWED_ORIGIN || "",
-).trim();
-const allowedOrigins = new Set(
-  [
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
-    configuredFrontendOrigin,
-  ].filter(Boolean),
-);
+const { allowedOrigins, isAllowedOrigin } = require("./src/lib/origins");
 // --- AI Search Rate Limiter ---
 const searchRateWindow = new Map();
 const SEARCH_RATE_LIMIT = 5; // Max 5 searches
@@ -106,14 +99,6 @@ function getClientIp(req) {
     }
   }
   return req.socket?.remoteAddress || "unknown";
-}
-
-function isAllowedOrigin(req) {
-  // /search is only ever called by a browser (the main site or an embedded
-  // widget), both of which always send an Origin header, so a request
-  // without one is rejected rather than let through.
-  const origin = String(req.headers.origin || "").trim();
-  return Boolean(origin) && allowedOrigins.has(origin);
 }
 
 function checkSearchRateLimit(req, res) {
@@ -236,6 +221,9 @@ const server = createServer(async (req, res) => {
     }
 
     if (path === "/search" && req.method === "POST") {
+      // /search is only ever called by a browser (the main site or an
+      // embedded widget), both of which always send an Origin header, so a
+      // request without one is rejected rather than let through.
       if (!isAllowedOrigin(req)) {
         res.statusCode = 403;
         res.end(JSON.stringify({ error: "Origin not allowed" }));
@@ -328,6 +316,16 @@ const server = createServer(async (req, res) => {
 
     if (path === "/account/2fa/resend" && req.method === "POST") {
       await resendTwoFactor(req, res);
+      return;
+    }
+
+    if (path === "/account/logout" && req.method === "POST") {
+      await logout(req, res);
+      return;
+    }
+
+    if (path === "/admin/audit-log" && req.method === "GET") {
+      await getAdminAuditLog(req, res);
       return;
     }
 

@@ -5,6 +5,7 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
+    "admin:set": "node src/scripts/setAdmin.js",
     "dev": "node server.js",
     "backfill:embeddings": "node src/scripts/backfillEmbeddings.js",
     "backfill:milvus": "node src/scripts/backfillMilvus.js",

@@ -2,7 +2,8 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useAlert } from "../components/AlertProvider";
-import AdminMoveCounty from "../components/AdminMoveCounty";
+import Link from "next/link";
+import AdminMoveCounty, { type AdminFetch } from "../components/AdminMoveCounty";
 
 type PendingAccount = {
   id: number;
@@ -52,7 +53,6 @@ type SecurityOverview = {
   rateLimited: RateLimitedIp[];
 };
 
-const ADMIN_KEY_STORAGE = "adminKey";
 const API_BASE_RAW =
   process.env.NEXT_PUBLIC_API_URL || process.env.NEXT_PUBLIC_API_BASE;
 const API_BASE =
@@ -64,14 +64,59 @@ function escapeIfNeeded(value: unknown): string {
   return String(value ?? "");
 }
 
+// Why the dashboard is (or isn't) shown. Every admin API call can move the
+// page back to one of the blocked states, e.g. when the admin sign-in gets
+// too old and the backend asks for a fresh one.
+type AccessState =
+  | "checking"
+  | "signed-out"
+  | "not-admin"
+  | "reauth"
+  | "password-change"
+  | "ready";
+
+const ACCESS_CODES: Record<string, AccessState> = {
+  admin_login_required: "signed-out",
+  not_admin: "not-admin",
+  admin_key_disabled: "not-admin",
+  admin_reauth_required: "reauth",
+  password_change_required: "password-change",
+};
+
+type AuditEntry = {
+  id: number;
+  admin: string;
+  via: string;
+  action: string;
+  target: string | null;
+  details: Record<string, unknown> | null;
+  ip: string | null;
+  createdAt: number;
+};
+
+const ACTION_LABELS: Record<string, string> = {
+  "account.approve": "Approved signup",
+  "account.reject": "Rejected signup",
+  "account.move_county": "Moved account",
+  "account_request.approve": "Accepted account request",
+  "account_request.deny": "Denied account request",
+  "security.clear_ip": "Cleared IP",
+  "security.clear_all": "Cleared all security state",
+  "embed_origin.create": "Added embed site",
+  "embed_origin.revoke": "Revoked embed site",
+  "admin.grant": "Granted admin",
+  "admin.revoke": "Removed admin",
+};
+
 export default function AdminPage() {
-  const [adminKey, setAdminKey] = useState("");
+  const [access, setAccess] = useState<AccessState>("checking");
+  const [adminName, setAdminName] = useState("");
   const [pendingAccounts, setPendingAccounts] = useState<PendingAccount[]>([]);
   const [accountRequests, setAccountRequests] = useState<AccountRequest[]>([]);
   const [loading, setLoading] = useState(false);
   const [securityLoading, setSecurityLoading] = useState(false);
-  const [keyError, setKeyError] = useState(false);
   const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [auditLog, setAuditLog] = useState<AuditEntry[]>([]);
   const [securityOverview, setSecurityOverview] = useState<SecurityOverview>({
     blocked: [],
     suspicious: [],
@@ -82,208 +127,148 @@ export default function AdminPage() {
   const pendingCount = useMemo(() => pendingAccounts.length, [pendingAccounts]);
   const requestCount = useMemo(() => accountRequests.length, [accountRequests]);
 
-  const loadAccountRequests = useCallback(
-    async (overrideKey?: string) => {
-      const key = (overrideKey || adminKey).trim();
-      if (!key) {
-        return;
-      }
-
-      const response = await fetch(`${API_BASE}/admin/account-requests`, {
+  // All admin calls go through here: the session cookie authenticates them
+  // (no key in the page), and auth failures switch the page to the right
+  // "sign in again" / "not an admin" screen instead of a generic error.
+  const adminFetch = useCallback<AdminFetch>(async (path, init = {}) => {
+    try {
+      const response = await fetch(`${API_BASE}${path}`, {
+        ...init,
+        credentials: "include",
+        cache: "no-store",
         headers: {
-          "X-Admin-Key": key,
+          ...(init.body ? { "Content-Type": "application/json" } : {}),
+          ...(init.headers || {}),
         },
       });
-
-      if (response.status === 403) {
-        setKeyError(true);
-        setAccountRequests([]);
-        return;
+      const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+      const blocked = ACCESS_CODES[String(data.code || "")];
+      if ((response.status === 401 || response.status === 403) && blocked) {
+        setAccess(blocked);
+        return null;
       }
-
-      if (!response.ok) {
-        return;
-      }
-
-      const data = (await response.json()) as { requests?: AccountRequest[] };
-      setAccountRequests(Array.isArray(data.requests) ? data.requests : []);
-    },
-    [adminKey],
-  );
-
-  useEffect(() => {
-    const savedKey = sessionStorage.getItem(ADMIN_KEY_STORAGE);
-    if (savedKey) {
-      setAdminKey(savedKey);
-      void (async () => {
-        setLoading(true);
-        try {
-          const response = await fetch(`${API_BASE}/admin/pending`, {
-            headers: {
-              "X-Admin-Key": savedKey,
-            },
-          });
-
-          if (response.status === 403) {
-            setKeyError(true);
-            setPendingAccounts([]);
-            setAccountRequests([]);
-            showAlert("Access denied. Wrong admin key.", "error");
-            return;
-          }
-
-          if (!response.ok) {
-            showAlert("Failed to load pending accounts.", "error");
-            return;
-          }
-
-          const data = (await response.json()) as {
-            pending?: PendingAccount[];
-          };
-          setPendingAccounts(Array.isArray(data.pending) ? data.pending : []);
-          await loadAccountRequests(savedKey);
-          await loadSecurity(savedKey);
-        } catch {
-          return;
-        } finally {
-          setLoading(false);
-        }
-      })();
+      return { ok: response.ok, status: response.status, data };
+    } catch {
+      return { ok: false, status: 0, data: {} };
     }
-  }, [loadAccountRequests, showAlert]);
-
-  const saveKey = useCallback((value: string) => {
-    setAdminKey(value);
-    sessionStorage.setItem(ADMIN_KEY_STORAGE, value);
-    setKeyError(false);
   }, []);
 
-  const loadPending = useCallback(async () => {
-    const key = adminKey.trim();
-    if (!key) {
-      showAlert("Please enter your admin key first.", "error");
-      return;
+  const loadSecurity = useCallback(async () => {
+    setSecurityLoading(true);
+    try {
+      const result = await adminFetch("/admin/security");
+      if (!result?.ok) return;
+      const data = result.data as Partial<SecurityOverview>;
+      setSecurityOverview({
+        blocked: Array.isArray(data.blocked) ? data.blocked : [],
+        suspicious: Array.isArray(data.suspicious) ? data.suspicious : [],
+        rateLimited: Array.isArray(data.rateLimited) ? data.rateLimited : [],
+      });
+    } finally {
+      setSecurityLoading(false);
     }
+  }, [adminFetch]);
 
+  const loadAuditLog = useCallback(async () => {
+    const result = await adminFetch("/admin/audit-log?limit=50");
+    if (result?.ok && Array.isArray(result.data.entries)) {
+      setAuditLog(result.data.entries as AuditEntry[]);
+    }
+  }, [adminFetch]);
+
+  const loadDashboard = useCallback(async () => {
     setLoading(true);
     try {
-      const response = await fetch(`${API_BASE}/admin/pending`, {
-        headers: {
-          "X-Admin-Key": key,
-        },
-      });
-
-      if (response.status === 403) {
-        setKeyError(true);
-        showAlert("Access denied. Wrong admin key.", "error");
-        setPendingAccounts([]);
-        setAccountRequests([]);
+      const [pending, requests] = await Promise.all([
+        adminFetch("/admin/pending"),
+        adminFetch("/admin/account-requests"),
+      ]);
+      if (!pending || !requests) return;
+      if (!pending.ok) {
+        showAlert(String(pending.data.error || "Failed to load pending accounts."), "error");
         return;
       }
-
-      if (!response.ok) {
-        const data = await response.json().catch(() => ({}));
-        showAlert(data.error || "Failed to load pending accounts.", "error");
-        return;
-      }
-
-      const data = (await response.json()) as { pending?: PendingAccount[] };
-      setPendingAccounts(Array.isArray(data.pending) ? data.pending : []);
-      await loadAccountRequests(key);
-      setKeyError(false);
-      showAlert("Pending accounts loaded.", "success");
-      await loadSecurity(key);
-    } catch {
-      showAlert("Failed to load pending accounts.", "error");
+      setPendingAccounts(
+        Array.isArray(pending.data.pending) ? (pending.data.pending as PendingAccount[]) : [],
+      );
+      setAccountRequests(
+        requests.ok && Array.isArray(requests.data.requests)
+          ? (requests.data.requests as AccountRequest[])
+          : [],
+      );
+      await Promise.all([loadSecurity(), loadAuditLog()]);
     } finally {
       setLoading(false);
     }
-  }, [adminKey, loadAccountRequests, showAlert]);
+  }, [adminFetch, loadAuditLog, loadSecurity, showAlert]);
 
-  const loadSecurity = useCallback(
-    async (overrideKey?: string) => {
-      const key = (overrideKey || adminKey).trim();
-      if (!key) {
-        return;
-      }
-
-      setSecurityLoading(true);
-      try {
-        const response = await fetch(`${API_BASE}/admin/security`, {
-          headers: {
-            "X-Admin-Key": key,
-          },
-        });
-
-        if (response.status === 403) {
-          setKeyError(true);
+  // Who is signed in? Only real admin accounts get the dashboard.
+  useEffect(() => {
+    let cancelled = false;
+    fetch(`${API_BASE}/account/session`, { credentials: "include", cache: "no-store" })
+      .then(async (response) => {
+        const data = await response.json().catch(() => ({}));
+        if (cancelled) return;
+        if (!response.ok || !data?.authenticated) {
+          setAccess("signed-out");
           return;
         }
-
-        if (!response.ok) {
-          return;
+        setAdminName(String(data.user?.username || ""));
+        if (!data.user?.isAdmin) {
+          setAccess("not-admin");
+        } else if (data.user?.mustChangePassword) {
+          setAccess("password-change");
+        } else {
+          setAccess("ready");
         }
+      })
+      .catch(() => {
+        if (!cancelled) setAccess("signed-out");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
-        const data = (await response.json()) as Partial<SecurityOverview>;
-        setSecurityOverview({
-          blocked: Array.isArray(data.blocked) ? data.blocked : [],
-          suspicious: Array.isArray(data.suspicious) ? data.suspicious : [],
-          rateLimited: Array.isArray(data.rateLimited) ? data.rateLimited : [],
-        });
-      } catch {
-        return;
-      } finally {
-        setSecurityLoading(false);
-      }
-    },
-    [adminKey],
-  );
+  useEffect(() => {
+    if (access !== "ready") return;
+    // Deferred so the state updates inside loadDashboard don't run
+    // synchronously within the effect.
+    const timer = window.setTimeout(() => void loadDashboard(), 0);
+    return () => window.clearTimeout(timer);
+  }, [access, loadDashboard]);
+
+  const signOut = useCallback(async (nextPath = "/account/login") => {
+    await fetch(`${API_BASE}/account/logout`, {
+      method: "POST",
+      credentials: "include",
+    }).catch(() => undefined);
+    window.location.href = nextPath;
+  }, []);
 
   const clearSecurity = useCallback(
     async (ip?: string) => {
-      const key = adminKey.trim();
-      if (!key) {
-        showAlert("Please enter your admin key first.", "error");
-        return;
-      }
-
       setSecurityLoading(true);
       try {
-        const response = await fetch(`${API_BASE}/admin/security`, {
+        const result = await adminFetch("/admin/security", {
           method: "DELETE",
-          headers: {
-            "Content-Type": "application/json",
-            "X-Admin-Key": key,
-          },
           body: JSON.stringify(ip ? { ip } : {}),
         });
-
-        const data = await response.json().catch(() => ({}));
-        if (response.status === 403) {
-          setKeyError(true);
-          showAlert("Access denied. Wrong admin key.", "error");
+        if (!result) return;
+        if (!result.ok) {
+          showAlert(String(result.data.error || "Failed to clear security state."), "error");
           return;
         }
-
-        if (!response.ok) {
-          showAlert(data.error || "Failed to clear security state.", "error");
-          return;
-        }
-
         showAlert(
-          ip
-            ? `Cleared security state for ${ip}.`
-            : "Cleared all security state.",
+          ip ? `Cleared security state for ${ip}.` : "Cleared all security state.",
           "success",
         );
-        await loadSecurity(key);
-      } catch {
-        showAlert("Failed to clear security state.", "error");
+        await Promise.all([loadSecurity(), loadAuditLog()]);
       } finally {
         setSecurityLoading(false);
       }
     },
-    [adminKey, loadSecurity, showAlert],
+    [adminFetch, loadAuditLog, loadSecurity, showAlert],
   );
 
   const accountAction = useCallback(
@@ -294,47 +279,22 @@ export default function AdminPage() {
       successMessage: string,
       errorMessage: string,
     ) => {
-      const key = adminKey.trim();
-      if (!key) {
-        showAlert("Please enter your admin key first.", "error");
-        return;
-      }
-
       setSelectedId(id);
       try {
-        const response = await fetch(`${API_BASE}${url}`, {
-          method,
-          headers: {
-            "Content-Type": "application/json",
-            "X-Admin-Key": key,
-          },
-          body: JSON.stringify({ id }),
-        });
-
-        const data = await response.json().catch(() => ({}));
-        if (response.status === 403) {
-          setKeyError(true);
-          showAlert("Access denied. Wrong admin key.", "error");
+        const result = await adminFetch(url, { method, body: JSON.stringify({ id }) });
+        if (!result) return;
+        if (!result.ok) {
+          showAlert(String(result.data.error || errorMessage), "error");
           return;
         }
-
-        if (!response.ok) {
-          showAlert(data.error || errorMessage, "error");
-          return;
-        }
-
-        setPendingAccounts((prev) =>
-          prev.filter((account) => account.id !== id),
-        );
-        setKeyError(false);
+        setPendingAccounts((prev) => prev.filter((account) => account.id !== id));
         showAlert(successMessage, "success");
-      } catch {
-        showAlert(errorMessage, "error");
+        void loadAuditLog();
       } finally {
         setSelectedId(null);
       }
     },
-    [adminKey, showAlert],
+    [adminFetch, loadAuditLog, showAlert],
   );
 
   const requestAction = useCallback(
@@ -345,93 +305,65 @@ export default function AdminPage() {
       successMessage: string,
       errorMessage: string,
     ) => {
-      const key = adminKey.trim();
-      if (!key) {
-        showAlert("Please enter your admin key first.", "error");
-        return;
-      }
-
       setSelectedId(id);
       try {
-        const response = await fetch(`${API_BASE}${url}`, {
-          method,
-          headers: {
-            "Content-Type": "application/json",
-            "X-Admin-Key": key,
-          },
-          body: JSON.stringify({ id }),
-        });
-
-        const data = await response.json().catch(() => ({}));
-        if (response.status === 403) {
-          setKeyError(true);
-          showAlert("Access denied. Wrong admin key.", "error");
+        const result = await adminFetch(url, { method, body: JSON.stringify({ id }) });
+        if (!result) return;
+        if (!result.ok) {
+          showAlert(String(result.data.error || errorMessage), "error");
           return;
         }
-
-        if (!response.ok) {
-          showAlert(data.error || errorMessage, "error");
-          return;
-        }
-
         setAccountRequests((prev) => prev.filter((request) => request.id !== id));
-        setKeyError(false);
-
-        if (data?.account?.temporaryPassword) {
+        const account = result.data.account as { temporaryPassword?: string } | undefined;
+        if (account?.temporaryPassword) {
           showAlert(
-            `${successMessage} Temporary password: ${data.account.temporaryPassword}`,
+            `${successMessage} Temporary password: ${account.temporaryPassword}`,
             "success",
           );
         } else {
           showAlert(successMessage, "success");
         }
-      } catch {
-        showAlert(errorMessage, "error");
+        void loadAuditLog();
       } finally {
         setSelectedId(null);
       }
     },
-    [adminKey, showAlert],
+    [adminFetch, loadAuditLog, showAlert],
   );
+
+  if (access !== "ready") {
+    return <AccessGate access={access} adminName={adminName} onSignOut={signOut} />;
+  }
 
   return (
     <main className="min-h-[calc(100vh-5rem)] bg-transparent px-4 py-10 text-slate-100 sm:px-6 lg:px-8">
       <div className="mx-auto flex w-full max-w-5xl flex-col gap-6">
-        <section className="rounded-3xl border border-white/10 bg-white/92 p-6 text-slate-900 shadow-2xl shadow-black/30 backdrop-blur-xl sm:p-8">
-          <label
-            className="mb-2 block text-sm font-medium text-slate-700"
-            htmlFor="admin-key-input"
-          >
-            Admin Key
-          </label>
-          <div className="flex flex-col gap-3 sm:flex-row">
-            <input
-              id="admin-key-input"
-              type="password"
-              autoComplete="off"
-              value={adminKey}
-              onChange={(e) => saveKey(e.target.value)}
-              placeholder="Enter your admin key"
-              className="block w-full rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm text-black shadow-sm outline-none transition placeholder-slate-400 focus:border-slate-700 focus:ring-2 focus:ring-slate-200"
-            />
+        <section className="flex flex-col gap-3 rounded-3xl border border-white/10 bg-white/92 p-6 text-slate-900 shadow-2xl shadow-black/30 backdrop-blur-xl sm:flex-row sm:items-center sm:justify-between sm:p-8">
+          <div>
+            <h1 className="text-lg font-semibold text-slate-900">Admin</h1>
+            <p className="text-sm text-slate-500">
+              Signed in as{" "}
+              <span className="font-medium text-slate-700">{escapeIfNeeded(adminName)}</span>.
+              Every change here is recorded in the activity log below.
+            </p>
+          </div>
+          <div className="flex gap-2">
             <button
               type="button"
-              onClick={() => void loadPending()}
+              onClick={() => void loadDashboard()}
               disabled={loading}
-              className="rounded-2xl bg-sky-600 px-5 py-3 text-sm font-semibold text-white shadow-lg shadow-sky-950/20 transition hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-60"
+              className="rounded-2xl bg-sky-600 px-5 py-2.5 text-sm font-semibold text-white shadow-lg shadow-sky-950/20 transition hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-60"
             >
-              {loading ? "Loading..." : "Load Pending"}
+              {loading ? "Loading..." : "Refresh"}
+            </button>
+            <button
+              type="button"
+              onClick={() => void signOut("/")}
+              className="rounded-2xl border border-slate-200 px-5 py-2.5 text-sm font-semibold text-slate-700 transition hover:bg-slate-50"
+            >
+              Sign out
             </button>
           </div>
-          {keyError ? (
-            <p className="mt-2 text-sm font-medium text-red-600">
-              Incorrect admin key.
-            </p>
-          ) : (
-            <p className="mt-2 text-sm text-slate-500">
-              Your key is saved only in this browser tab.
-            </p>
-          )}
         </section>
 
         <section className="overflow-hidden rounded-4xl border border-white/10 bg-white/92 text-slate-900 shadow-2xl shadow-black/30 backdrop-blur-xl">
@@ -448,7 +380,7 @@ export default function AdminPage() {
 
           {pendingAccounts.length === 0 ? (
             <div className="px-6 py-14 text-center text-sm text-slate-500 sm:px-8">
-              No pending signups. Enter your admin key and load accounts.
+              No pending signups.
             </div>
           ) : (
             <div className="divide-y divide-slate-100">
@@ -590,8 +522,8 @@ export default function AdminPage() {
 
         <AdminMoveCounty
           apiBase={API_BASE}
-          adminKey={adminKey}
-          onKeyError={() => setKeyError(true)}
+          adminFetch={adminFetch}
+          onChange={() => void loadAuditLog()}
         />
 
         <section className="rounded-4xl border border-white/10 bg-white/92 p-6 text-slate-900 shadow-2xl shadow-black/30 backdrop-blur-xl sm:p-8">
@@ -711,7 +643,154 @@ export default function AdminPage() {
             </div>
           </div>
         </section>
+
+        <section className="overflow-hidden rounded-4xl border border-white/10 bg-white/92 text-slate-900 shadow-2xl shadow-black/30 backdrop-blur-xl">
+          <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4 sm:px-8">
+            <div>
+              <h2 className="text-lg font-semibold text-slate-900">Activity Log</h2>
+              <p className="text-sm text-slate-500">
+                The last {auditLog.length} admin actions, newest first.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void loadAuditLog()}
+              className="rounded-2xl border border-sky-300 bg-sky-50 px-4 py-2 text-sm font-semibold text-sky-700 transition hover:bg-sky-100"
+            >
+              Refresh
+            </button>
+          </div>
+          {auditLog.length === 0 ? (
+            <div className="px-6 py-10 text-center text-sm text-slate-500 sm:px-8">
+              No admin actions recorded yet.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-xl text-left text-sm">
+                <thead className="bg-slate-50 text-xs uppercase tracking-wide text-slate-500">
+                  <tr>
+                    <th className="px-6 py-2 font-semibold sm:px-8">When</th>
+                    <th className="px-3 py-2 font-semibold">Admin</th>
+                    <th className="px-3 py-2 font-semibold">Action</th>
+                    <th className="px-3 py-2 font-semibold">Target</th>
+                    <th className="px-6 py-2 font-semibold sm:px-8">IP</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {auditLog.map((entry) => (
+                    <tr key={entry.id}>
+                      <td className="whitespace-nowrap px-6 py-2 text-slate-500 sm:px-8">
+                        {new Date(entry.createdAt).toLocaleString()}
+                      </td>
+                      <td className="px-3 py-2 text-slate-700">
+                        {escapeIfNeeded(entry.admin)}
+                        {entry.via !== "session" && (
+                          <span className="ml-1 rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-700">
+                            {escapeIfNeeded(entry.via)}
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-3 py-2 font-medium text-slate-900">
+                        {ACTION_LABELS[entry.action] || escapeIfNeeded(entry.action)}
+                      </td>
+                      <td className="px-3 py-2 text-slate-700">
+                        {escapeIfNeeded(entry.target ?? "")}
+                        {entry.action === "account.move_county" && entry.details
+                          ? ` → ${escapeIfNeeded(entry.details.county)}, ${escapeIfNeeded(entry.details.state)}`
+                          : ""}
+                      </td>
+                      <td className="px-6 py-2 text-slate-500 sm:px-8">
+                        {escapeIfNeeded(entry.ip ?? "")}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
       </div>
+    </main>
+  );
+}
+
+const GATE_COPY: Record<
+  Exclude<AccessState, "ready">,
+  { title: string; body: string }
+> = {
+  checking: { title: "Checking access…", body: "" },
+  "signed-out": {
+    title: "Admin sign-in required",
+    body: "Sign in with your administrator account (password and emailed code), then come back to this page.",
+  },
+  "not-admin": {
+    title: "Not authorized",
+    body: "This account doesn't have administrator access. If you need it, ask an existing CountyWyde administrator.",
+  },
+  reauth: {
+    title: "Please sign in again",
+    body: "For security, admin tools require a recent sign-in. Sign in again to continue.",
+  },
+  "password-change": {
+    title: "Change your password first",
+    body: "Your account is using a temporary password. Set a new one before using admin tools.",
+  },
+};
+
+function AccessGate({
+  access,
+  adminName,
+  onSignOut,
+}: {
+  access: Exclude<AccessState, "ready">;
+  adminName: string;
+  onSignOut: (nextPath?: string) => Promise<void>;
+}) {
+  const copy = GATE_COPY[access];
+  return (
+    <main className="min-h-[calc(100vh-5rem)] bg-transparent px-4 py-16 text-slate-100 sm:px-6">
+      <section className="mx-auto max-w-md rounded-3xl border border-white/10 bg-white/92 p-8 text-center text-slate-900 shadow-2xl shadow-black/30 backdrop-blur-xl">
+        <h1 className="text-xl font-semibold">{copy.title}</h1>
+        {copy.body && <p className="mt-3 text-sm text-slate-600">{copy.body}</p>}
+        {adminName && access !== "checking" && access !== "signed-out" && (
+          <p className="mt-2 text-xs text-slate-500">Signed in as {adminName}</p>
+        )}
+        <div className="mt-6 flex justify-center gap-2">
+          {access === "signed-out" && (
+            <Link
+              href="/account/login"
+              className="rounded-2xl bg-sky-600 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-sky-500"
+            >
+              Sign in
+            </Link>
+          )}
+          {access === "reauth" && (
+            <button
+              type="button"
+              onClick={() => void onSignOut("/account/login")}
+              className="rounded-2xl bg-sky-600 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-sky-500"
+            >
+              Sign in again
+            </button>
+          )}
+          {access === "password-change" && (
+            <Link
+              href="/account/change-password"
+              className="rounded-2xl bg-sky-600 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-sky-500"
+            >
+              Change password
+            </Link>
+          )}
+          {access === "not-admin" && (
+            <Link
+              href="/"
+              className="rounded-2xl border border-slate-200 px-5 py-2.5 text-sm font-semibold text-slate-700 transition hover:bg-slate-50"
+            >
+              Back to search
+            </Link>
+          )}
+        </div>
+      </section>
     </main>
   );
 }
