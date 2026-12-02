@@ -13,6 +13,7 @@ const { filenameFromResponse } = require("../lib/sourceCrawler");
 const {
   MAX_FILE_BYTES,
   ingestDocument,
+  toIsoDate,
   removeSource,
   resolveMimeType,
 } = require("../lib/ingest");
@@ -75,7 +76,8 @@ function cleanName(value) {
 }
 
 // POST /api/v1/documents
-//   { "name": "agenda-2026-11-04.pdf", "type": "application/pdf", "base64": "..." }
+//   { "name": "agenda-2026-11-04.pdf", "type": "application/pdf", "base64": "...",
+//     "documentDate": "2026-11-04" (optional) }
 //   or { "url": "https://county.gov/files/agenda.pdf", "name": "optional override" }
 // Re-sending a document with the same name replaces the previous version.
 async function pushDocument(req, res) {
@@ -90,6 +92,17 @@ async function pushDocument(req, res) {
       error: error.message || "Invalid JSON body",
     });
     return;
+  }
+
+  // Optional: the date the document is "as of" (meeting date, effective
+  // date). Search uses it to prefer the most recent information.
+  let documentDate = null;
+  if (body.documentDate !== undefined && body.documentDate !== null && body.documentDate !== "") {
+    documentDate = toIsoDate(String(body.documentDate));
+    if (!documentDate) {
+      send(res, 422, { error: "documentDate must be a date such as 2026-11-04" });
+      return;
+    }
   }
 
   let buffer;
@@ -156,6 +169,7 @@ async function pushDocument(req, res) {
       state: auth.state,
       sourceName: name,
       sourceUrl,
+      documentDate,
       replace: true,
     });
     send(res, result.replaced ? 200 : 201, {
