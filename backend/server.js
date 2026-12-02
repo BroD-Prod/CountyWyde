@@ -71,6 +71,7 @@ const {
 } = require("./src/controllers/publicApiControllers");
 
 const { startDocumentMonitor } = require("./src/lib/sourceCrawler");
+const searchCache = require("./src/lib/searchCache");
 
 const hostname = process.env.HOSTNAME || "127.0.0.1";
 const port = Number(process.env.PORT || 1337);
@@ -512,4 +513,11 @@ const server = createServer(async (req, res) => {
 server.listen(port, hostname, () => {
   console.log(`Server running at http://${hostname}:${port}/`);
   startDocumentMonitor();
+  if (process.env.REDIS_URL) {
+    searchCache.ready().then((ok) =>
+      console.log(ok ? "[searchCache] Redis connected; popular searches will be cached per county" : "[searchCache] Redis not reachable yet; searching without cache"),
+    );
+  } else {
+    console.log("[searchCache] REDIS_URL not set; search cache disabled");
+  }
 });

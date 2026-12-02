@@ -6,6 +6,8 @@ const { readChunks } = require("../lib/uploadStore");
 const helperController = require("./helperController");
 const { normalizeCounty, isRegisteredState } = require("../lib/countyRegistry");
 const db = require("../lib/db");
+const { applyRecencyBias, formatDate } = require("../lib/recency");
+const searchCache = require("../lib/searchCache");
 
 const genAi = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
 const MAX_JSON_BYTES = 1 * 1024 * 1024;
@@ -109,7 +111,7 @@ function rankByVector(records, queryEmbedding, max = 5) {
     .slice(0, max);
 }
 
-function rerankMatches(vectorMatches, lexicalMatches, prompt, max = 5) {
+function rerankMatches(vectorMatches, lexicalMatches, prompt, max = 5, now = Date.now()) {
   const promptTokens = tokenize(prompt).filter((token) => token.length > 2);
   const scores = new Map();
 
@@ -157,6 +159,9 @@ function rerankMatches(vectorMatches, lexicalMatches, prompt, max = 5) {
     }
   }
 
+  // Prefer newer documents among comparably relevant matches.
+  applyRecencyBias(Array.from(scores.values()), now);
+
   return Array.from(scores.values())
     .sort((a, b) => {
       if (b.score !== a.score) {
@@ -168,6 +173,20 @@ function rerankMatches(vectorMatches, lexicalMatches, prompt, max = 5) {
       return (b.vectorScore || 0) - (a.vectorScore || 0);
     })
     .slice(0, max);
+}
+
+// Used when embeddings are unavailable: rank by keyword overlap, then apply
+// the same recency bias as the hybrid path.
+function rankLexicalOnly(lexicalMatches, max, now = Date.now()) {
+  const items = lexicalMatches.map((entry, index) => ({
+    record: entry.record,
+    score: 1 / (RRF_K + index + 1),
+    vectorScore: 0,
+    lexicalScore: entry.score,
+    promptCoverage: entry.score,
+  }));
+  applyRecencyBias(items, now);
+  return items.sort((a, b) => b.score - a.score).slice(0, max);
 }
 
 async function rankVectorWithMilvus(records, queryEmbedding, county, state, max) {
@@ -205,13 +224,7 @@ async function rankHybrid(records, prompt, max = 5, { county, state } = {}) {
   }
 
   if (!queryEmbedding) {
-    return lexicalMatches.slice(0, max).map((entry, index) => ({
-      record: entry.record,
-      score: 1 / (RRF_K + index + 1),
-      vectorScore: 0,
-      lexicalScore: entry.score,
-      promptCoverage: entry.score,
-    }));
+    return rankLexicalOnly(lexicalMatches, max);
   }
 
   const reranked = rerankMatches(vectorMatches, lexicalMatches, prompt, max);
@@ -220,13 +233,7 @@ async function rankHybrid(records, prompt, max = 5, { county, state } = {}) {
     return reranked;
   }
 
-  return lexicalMatches.slice(0, max).map((entry, index) => ({
-    record: entry.record,
-    score: 1 / (RRF_K + index + 1),
-    vectorScore: 0,
-    lexicalScore: entry.score,
-    promptCoverage: entry.score,
-  }));
+  return rankLexicalOnly(lexicalMatches, max);
 }
 
 function selectTopChunksPerSource(
@@ -279,6 +286,7 @@ function buildEvidenceItems(matches) {
       originalFileName:
         String(record.originalFileName || record.source || "") || null,
       parsedType: record.parsedType || null,
+      documentDate: formatDate(match.documentDate),
       videoId: record.videoId || null,
       chunkIndex,
       chunkCount,
@@ -493,23 +501,38 @@ async function postSearch(req, res) {
       return;
     }
 
+    // Popular questions in this county are answered from Redis when the
+    // county's documents haven't changed since the answer was computed.
+    const cacheEntry = await searchCache.lookup({ county, state, prompt });
+    if (cacheEntry.hit) {
+      res.setHeader("X-Cache", "HIT");
+      res.statusCode = 200;
+      res.end(JSON.stringify(cacheEntry.hit));
+      return;
+    }
+    const respond = async (body) => {
+      await cacheEntry.store(body);
+      res.setHeader("X-Cache", "MISS");
+      res.statusCode = 200;
+      res.end(JSON.stringify(body));
+    };
+
     const countyUploads = await readChunks({ county, state });
     const rankedMatches = await rankHybrid(countyUploads, prompt, MAX_VECTOR, {
       county,
       state,
     });
 
-    if (
-      rankedMatches.length === 0 ||
-      rankedMatches[0].score < MIN_CONFIDENCE_SCORE
-    ) {
-      res.statusCode = 200;
-      res.end(
-        JSON.stringify({
-          result: "I do not have that information.",
-          sources: [],
-        })
-      );
+    // Judge confidence on relevance alone, before the recency bias.
+    const bestRelevance = Math.max(
+      0,
+      ...rankedMatches.map((match) => match.relevanceScore ?? match.score),
+    );
+    if (rankedMatches.length === 0 || bestRelevance < MIN_CONFIDENCE_SCORE) {
+      await respond({
+        result: "I do not have that information.",
+        sources: [],
+      });
       return;
     }
 
@@ -524,14 +547,18 @@ async function postSearch(req, res) {
     1. STRICT PARAPHRASING: You must completely rephrase the information using your own words, sentence structures, and vocabulary. Never copy blocks of text directly from the source. 
     2. FACTUAL RIGOR: Remain 100% faithful to the facts in the provided context. Do not invent details or bring in outside knowledge.
     3. FALLBACK: If the context does not contain information to answer the prompt, reply exactly: "I do not have that information."
-    4. STYLE: Present the summary in a professional, objective tone.`,
+    4. STYLE: Present the summary in a professional, objective tone.
+    5. RECENCY: Sources are listed with dates. When sources disagree or an item has been updated (fees, budgets, schedules, officials, ordinances), give the information from the most recent source and say which date it is as of. Mention older information only when it is clearly still relevant, and label it as older.`,
       generationConfig: {
         temperature: 0.4,
       },
     });
 
     const contextText = evidenceItems
-      .map((item) => `[Source: ${item.source}]\n${item.text}`)
+      .map(
+        (item) =>
+          `[Source: ${item.source}${item.documentDate ? ` | Date: ${item.documentDate}` : ""}]\n${item.text}`,
+      )
       .join("\n\n");
     const groundedPrompt = `Context:\n${contextText}\n\nQuestion: ${prompt}`;
 
@@ -558,6 +585,7 @@ async function postSearch(req, res) {
           item.source ||
           null,
         parsedType: item.parsedType || null,
+        documentDate: item.documentDate,
         ...(videoTimestampLink
           ? {
             timestamp: videoTimestampLink.timestamp,
@@ -570,13 +598,10 @@ async function postSearch(req, res) {
       };
     });
 
-    res.statusCode = 200;
-    res.end(
-      JSON.stringify({
-        result: resultText,
-        sources: responseSources,
-      })
-    );
+    await respond({
+      result: resultText,
+      sources: responseSources,
+    });
   } catch (error) {
     res.statusCode = error.message === "Payload too large" ? 413 : 400;
     res.end(JSON.stringify({ error: error.message || "Bad Request" }));
@@ -589,4 +614,6 @@ module.exports = {
   buildVideoTranscriptTimestampLink,
   findPdfDocumentBySource,
   resolveEmbedAccess,
+  rerankMatches,
+  rankLexicalOnly,
 };

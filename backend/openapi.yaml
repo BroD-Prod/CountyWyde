@@ -31,7 +31,11 @@ paths:
                     type: string
     post:
       summary: Run a county-aware search
-      description: Searches the county knowledge base for the submitted prompt and returns a grounded answer plus citations.
+      description: >-
+        Searches the county knowledge base for the submitted prompt and returns a grounded answer plus citations.
+        Among comparably relevant documents, newer ones rank higher (see `documentDate` on each source).
+        Answers to a county's popular questions may be served from a Redis cache; the cache for a county is
+        invalidated whenever its documents change.
       requestBody:
         required: true
         content:
@@ -55,6 +59,12 @@ paths:
       responses:
         '200':
           description: Search result returned
+          headers:
+            X-Cache:
+              description: HIT when the answer came from the county's popular-query cache, otherwise MISS
+              schema:
+                type: string
+                enum: [HIT, MISS]
           content:
             application/json:
               schema:
@@ -944,6 +954,11 @@ paths:
                     sourceUrl:
                       type: string
                       description: Optional public link to the county's copy of the file
+                    documentDate:
+                      type: string
+                      format: date
+                      example: '2026-11-04'
+                      description: Optional date the document is current as of (meeting or effective date). Newer documents rank higher in search.
                 - type: object
                   required: [url]
                   properties:
@@ -952,6 +967,10 @@ paths:
                       format: uri
                     name:
                       type: string
+                    documentDate:
+                      type: string
+                      format: date
+                      description: Optional date the document is current as of.
       responses:
         '201':
           description: Document added
@@ -1124,6 +1143,13 @@ components:
         parsedType:
           type: string
           nullable: true
+        documentDate:
+          type: string
+          format: date
+          nullable: true
+          description: >-
+            Date used to rank this document by recency: the push API's documentDate, else a date in the
+            file name, else the website's Last-Modified date, else when it was added to CountyWyde.
         timestamp:
           type: string
           nullable: true
