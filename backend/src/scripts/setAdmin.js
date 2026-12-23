@@ -2,6 +2,7 @@ require("dotenv").config();
 const os = require("node:os");
 const db = require("../lib/db");
 const { logAdminAction } = require("../lib/adminAuth");
+const { notifyAdmins } = require("../lib/adminAlerts");
 
 async function main() {
     const [usernameArg, flagArg] = process.argv.slice(2);
@@ -40,9 +41,24 @@ async function main() {
         { accountId: account.id },
     );
 
+    // Tell every admin (and, on removal, the person removed).
+    await notifyAdmins(
+        isAdmin ? `New admin: ${account.username}` : `Admin removed: ${account.username}`,
+        [
+            isAdmin
+                ? `${account.username} was made a CountyWyde admin from the server command line.`
+                : `${account.username} is no longer a CountyWyde admin and has been signed out.`,
+            `Run by: ${os.userInfo().username} on ${os.hostname()}`,
+        ],
+        { extraRecipients: isAdmin ? [] : [account.username] },
+    );
+
     console.log(
         `${account.username} is now ${isAdmin ? "an admin" : "no longer an admin"}.`,
     );
+    if (isAdmin) {
+        console.log("They'll be asked to set up an authenticator app the first time they open /admin.");
+    }
 }
 
 main()

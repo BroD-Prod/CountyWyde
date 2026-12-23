@@ -353,6 +353,12 @@ paths:
                 properties:
                   requiresTwoFactor:
                     type: boolean
+                  twoFactorMethod:
+                    type: string
+                    enum: [email, totp]
+                    description: >-
+                      totp when the account has an authenticator app (no code is emailed; POST
+                      /account/2fa/resend is refused), otherwise email.
                   message:
                     type: string
         '401':
@@ -703,6 +709,74 @@ paths:
         '403':
           description: Forbidden
 
+  /admin/totp/setup:
+    post:
+      summary: Start setting up an authenticator app (admin without one)
+      description: >-
+        Needs an admin session (any second factor), the frontend Origin and the account password. Returns a new
+        secret that only takes effect after /admin/totp/confirm, within 15 minutes. 409 if an app is already set
+        up: reset it with `npm run admin:reset-2fa -- <email>` on the server.
+      security:
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [password]
+              properties:
+                password:
+                  type: string
+                  format: password
+      responses:
+        '200':
+          description: Secret to add to the app
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  secret:
+                    type: string
+                    description: Base32 secret (for manual entry)
+                  otpauthUrl:
+                    type: string
+                    example: otpauth://totp/CountyWyde:admin%40example.gov?secret=...&issuer=CountyWyde
+                  expiresInSeconds:
+                    type: integer
+        '401':
+          description: Not signed in, or password incorrect
+        '403':
+          description: Not an admin, wrong Origin, or Cloudflare Access missing
+        '409':
+          description: An authenticator app is already set up
+  /admin/totp/confirm:
+    post:
+      summary: Finish authenticator-app setup with a code from the app
+      description: >-
+        Turns the app on: from now on sign-in asks for its code and no code is emailed. This browser's session
+        becomes app-verified and the account's other sessions are ended. Audit-logged and emailed to all admins.
+      security:
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code]
+              properties:
+                code:
+                  type: string
+                  pattern: '^\d{6}$'
+      responses:
+        '200':
+          description: Authenticator app is on
+        '400':
+          description: Wrong code, or setup expired
+        '409':
+          description: Already set up
   /admin/audit-log:
     get:
       summary: Recent admin actions, newest first (admin only)
@@ -1069,9 +1143,15 @@ components:
       description: >-
         Break-glass only, for server-side scripts. Disabled unless ADMIN_KEY_ENABLED=true and ADMIN_KEY is at
         least 32 characters; refused on any request that carries an Origin header (i.e. from a browser).
-        Normal admin access is a signed-in account with is_admin. Admin sessions must be younger than
-        ADMIN_SESSION_MAX_AGE_MINUTES (401 code admin_reauth_required), and state-changing admin requests must
-        come from the CountyWyde frontend Origin (403 code bad_origin). Every admin change is audit-logged.
+        Normal admin access is a signed-in account with is_admin whose session was verified with the
+        account's authenticator app (403 code admin_totp_setup_required until one is set up via
+        /admin/totp/setup; 401 admin_reauth_required for a session made another way). Admin sessions must be
+        younger than ADMIN_SESSION_MAX_AGE_MINUTES (default 60; 401 code admin_reauth_required), and
+        state-changing admin requests must come from the CountyWyde frontend Origin (403 code bad_origin).
+        When Cloudflare Access is configured (CF_ACCESS_TEAM_DOMAIN + CF_ACCESS_AUD), every admin request,
+        including ones using this key, also needs a valid Cf-Access-Jwt-Assertion header (403 code
+        admin_access_required, or admin_access_mismatch when CF_ACCESS_REQUIRE_MATCHING_EMAIL is on).
+        Every admin change is audit-logged.
     countyApiKey:
       type: http
       scheme: bearer

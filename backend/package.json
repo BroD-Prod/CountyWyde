@@ -6,6 +6,7 @@
   "scripts": {
     "start": "node server.js",
     "admin:set": "node src/scripts/setAdmin.js",
+    "admin:reset-2fa": "node src/scripts/resetAdmin2fa.js",
     "dev": "node server.js",
     "backfill:embeddings": "node src/scripts/backfillEmbeddings.js",
     "backfill:milvus": "node src/scripts/backfillMilvus.js",
@@ -20,7 +21,7 @@
     "@google/generative-ai": "^0.24.1",
     "@zilliz/milvus2-sdk-node": "^2.6.17",
     "bcrypt": "^6.0.0",
-    "csv-parse": "^6.2.1",
+    "csv-parse": "^7.0.3",
     "dotenv": "^17.4.2",
     "ffmpeg": "^0.0.4",
     "lint": "^1.2.2",

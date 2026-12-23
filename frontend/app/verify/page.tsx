@@ -16,6 +16,17 @@ export default function VerifyPage() {
     const [resendCooldown, setResendCooldown] = useState<number>(0);
     const [error, setError] = useState<string>("");
     const [success, setSuccess] = useState<string>("");
+    // "totp" when the account signs in with an authenticator app (set by the
+    // login page). Read after mount so the page needs no Suspense boundary.
+    const [usesApp, setUsesApp] = useState<boolean>(false);
+
+    useEffect(() => {
+        const params = new URLSearchParams(window.location.search);
+        // Deferred like the admin page's loader, so the state update isn't
+        // synchronous inside the effect.
+        const timer = window.setTimeout(() => setUsesApp(params.get("method") === "totp"), 0);
+        return () => window.clearTimeout(timer);
+    }, []);
 
     const apiBase = useMemo<string>(() => {
         return process.env.NEXT_PUBLIC_API_URL || process.env.NEXT_PUBLIC_API_BASE || "http://localhost:1337";
@@ -121,7 +132,9 @@ export default function VerifyPage() {
                     </h1>
 
                     <p className="mt-3 text-sm leading-7 text-slate-600">
-                        Enter the 6-digit code sent to your county account email address.
+                        {usesApp
+                            ? "Enter the 6-digit code from your authenticator app."
+                            : "Enter the 6-digit code sent to your county account email address."}
                     </p>
 
                     <form className="mt-8 space-y-5" onSubmit={handleSubmit}>
@@ -155,6 +168,12 @@ export default function VerifyPage() {
                         </button>
                     </form>
 
+                    {usesApp ? (
+                        <p id="otp-feedback" className="mt-5 text-sm text-slate-600">
+                            Lost your phone? Ask another CountyWyde admin to have your
+                            authenticator app reset.
+                        </p>
+                    ) : (
                     <div className="mt-5 flex items-center justify-between gap-3">
                         <p id="otp-feedback" className="text-sm text-slate-600">
                             Didn&apos;t get a code?
@@ -172,6 +191,7 @@ export default function VerifyPage() {
                                     : "Resend code"}
                         </button>
                     </div>
+                    )}
 
                     {error ? (
                         <p className="mt-4 text-sm font-medium text-red-600">{error}</p>

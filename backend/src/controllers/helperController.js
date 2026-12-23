@@ -98,7 +98,30 @@ async function getAuthenticatedUser(req, options = {}) {
   );
 }
 
+// Errors whose message is written for the person making the request. Anything
+// else (database, bcrypt, email provider…) is logged and replaced with a
+// generic message, so internals such as table and column names never leak.
+const CLIENT_SAFE_ERRORS = new Map([
+  ["Payload too large", 413],
+  ["Invalid JSON body", 400],
+]);
+
+function sendRequestError(res, error, fallback = "Something went wrong. Please try again.") {
+  const message = String(error?.message || "");
+  const status = CLIENT_SAFE_ERRORS.get(message);
+  res.setHeader("Content-Type", "application/json");
+  if (status) {
+    res.statusCode = status;
+    res.end(JSON.stringify({ error: message }));
+    return;
+  }
+  console.error("[request] unexpected error:", message);
+  res.statusCode = 500;
+  res.end(JSON.stringify({ error: fallback }));
+}
+
 module.exports = {
+  sendRequestError,
   parseCookies,
   parseJsonBody,
   hashToken,

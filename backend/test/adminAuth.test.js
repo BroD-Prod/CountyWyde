@@ -70,7 +70,15 @@ async function call(handler, reqOptions) {
   return res;
 }
 
-async function createUser({ admin = false, approved = true, mustChange = false, sessionAgeMs = 0 } = {}) {
+// Admins get an authenticator app and an app-verified session by default,
+// since admin tools now require both (see adminHardening.test.js).
+async function createUser({
+  admin = false,
+  approved = true,
+  mustChange = false,
+  sessionAgeMs = 0,
+  totp = admin,
+} = {}) {
   const state = await db.prepare("SELECT id FROM states WHERE abbreviation = 'OH'").get();
   const username = `adm-${RUN}-${crypto.randomBytes(3).toString("hex")}@example.com`;
   const account = await db
@@ -82,14 +90,23 @@ async function createUser({ admin = false, approved = true, mustChange = false, 
   const token = crypto.randomBytes(16).toString("hex");
   const createdAt = Date.now() - sessionAgeMs;
   await db
-    .prepare("INSERT INTO sessions (user_id, token, expires_at, created_at) VALUES (?, ?, ?, ?)")
-    .run(account.id, crypto.createHash("sha256").update(token).digest("hex"), Date.now() + 3600000, createdAt);
+    .prepare("INSERT INTO sessions (user_id, token, expires_at, created_at, mfa_method) VALUES (?, ?, ?, ?, ?)")
+    .run(
+      account.id,
+      crypto.createHash("sha256").update(token).digest("hex"),
+      Date.now() + 3600000,
+      createdAt,
+      totp ? "totp" : "email",
+    );
+  if (totp) {
+    await db.prepare("UPDATE accounts SET totp_enabled_at = ? WHERE id = ?").run(Date.now(), account.id);
+  }
   return { id: account.id, username, cookie: `session_token=${token}` };
 }
 
 test.after(async () => {
   await db.ready;
-  await db.prepare("DELETE FROM admin_audit_log WHERE admin_username LIKE ? OR target LIKE ?").run(`adm-${RUN}-%`, `%${RUN}%`);
+  // admin_audit_log rows stay: the table is append-only (migration 008).
   await db.prepare("DELETE FROM account_creation_requests WHERE email LIKE ?").run(`req-${RUN}%`);
   await db.prepare("DELETE FROM embed_origins WHERE origin LIKE ?").run(`%${RUN}%`);
   await db.prepare("DELETE FROM accounts WHERE username LIKE ? OR username LIKE ?").run(`adm-${RUN}-%`, `req-${RUN}%`);

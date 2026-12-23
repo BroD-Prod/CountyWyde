@@ -56,8 +56,11 @@ async function appendJsonLine(filePath, payload) {
   } catch { }
 }
 
-function getClientIp(req) {
-  return req.socket?.remoteAddress || "unknown";
+// Shared with the rest of the server: see src/lib/clientIp.js.
+const { getClientIp } = require("./clientIp");
+
+function isLocalhostIp(ip) {
+  return ip === "::1" || ip === "127.0.0.1" || ip === "::ffff:127.0.0.1";
 }
 
 function isLocalDevRequest(req) {
@@ -65,8 +68,7 @@ function isLocalDevRequest(req) {
     return false;
   }
 
-  const ip = getClientIp(req);
-  return ip === "::1" || ip === "127.0.0.1" || ip === "::ffff:127.0.0.1";
+  return isLocalhostIp(getClientIp(req));
 }
 
 function getPath(req) {
@@ -107,7 +109,7 @@ async function getBlockInfo(ip) {
 
   const info = await db
     .prepare(
-      "SELECT blocked_until AS blockedUntil, reason, created_at AS createdAt FROM security_blocks WHERE ip = ? LIMIT 1",
+      `SELECT blocked_until AS "blockedUntil", reason, created_at AS "createdAt" FROM security_blocks WHERE ip = ? LIMIT 1`,
     )
     .get(ip);
 
@@ -115,6 +117,8 @@ async function getBlockInfo(ip) {
     return null;
   }
 
+  info.blockedUntil = Number(info.blockedUntil);
+  info.createdAt = Number(info.createdAt);
   if (info.blockedUntil <= Date.now()) {
     await db.prepare("DELETE FROM security_blocks WHERE ip = ?").run(ip);
     return null;
@@ -175,13 +179,15 @@ async function checkRateLimit(req) {
 
   const row = await db
     .prepare(
-      `SELECT count, reset_at AS resetAt
+      `SELECT count, reset_at AS "resetAt"
          FROM security_rate_limits
          WHERE ip = ? AND method = ? AND path = ?
          LIMIT 1`,
     )
     .get(ip, req.method, path);
 
+  // BIGINT arrives as a string; Date() and arithmetic need a number.
+  if (row) row.resetAt = Number(row.resetAt);
   if (!row || row.resetAt <= now) {
     await db
       .prepare(
@@ -252,10 +258,11 @@ async function addSuspicion(req, delta, reason) {
 
   const row = await db
     .prepare(
-      "SELECT score, reset_at AS resetAt FROM security_suspicion WHERE ip = ? LIMIT 1",
+      `SELECT score, reset_at AS "resetAt" FROM security_suspicion WHERE ip = ? LIMIT 1`,
     )
     .get(ip);
 
+  if (row) row.resetAt = Number(row.resetAt);
   const currentScore = !row || row.resetAt <= now ? delta : row.score + delta;
   const resetAt =
     !row || row.resetAt <= now ? now + SCORE_WINDOW_MS : row.resetAt;
@@ -339,7 +346,7 @@ async function getSecuritySnapshot(limit = 100) {
 
   const blocked = await db
     .prepare(
-      `SELECT ip, reason, blocked_until AS blockedUntil, created_at AS createdAt
+      `SELECT ip, reason, blocked_until AS "blockedUntil", created_at AS "createdAt"
          FROM security_blocks
          ORDER BY blocked_until DESC
          LIMIT ?`,
@@ -348,7 +355,7 @@ async function getSecuritySnapshot(limit = 100) {
 
   const suspicious = await db
     .prepare(
-      `SELECT ip, score, reset_at AS resetAt, updated_at AS updatedAt
+      `SELECT ip, score, reset_at AS "resetAt", updated_at AS "updatedAt"
          FROM security_suspicion
          ORDER BY score DESC, updated_at DESC
          LIMIT ?`,
@@ -357,7 +364,7 @@ async function getSecuritySnapshot(limit = 100) {
 
   const rateLimited = await db
     .prepare(
-      `SELECT ip, method, path, count, reset_at AS resetAt, updated_at AS updatedAt
+      `SELECT ip, method, path, count, reset_at AS "resetAt", updated_at AS "updatedAt"
          FROM security_rate_limits
          WHERE reset_at > ?
          ORDER BY count DESC, updated_at DESC
@@ -365,7 +372,19 @@ async function getSecuritySnapshot(limit = 100) {
     )
     .all(now, safeLimit);
 
-  return { blocked, suspicious, rateLimited };
+  // BIGINT columns arrive from pg as strings; the admin page wants numbers.
+  const toNumbers = (rows, keys) =>
+    rows.map((row) => {
+      const out = { ...row };
+      for (const key of keys) out[key] = Number(row[key]);
+      return out;
+    });
+
+  return {
+    blocked: toNumbers(blocked, ["blockedUntil", "createdAt"]),
+    suspicious: toNumbers(suspicious, ["resetAt", "updatedAt"]),
+    rateLimited: toNumbers(rateLimited, ["resetAt", "updatedAt"]),
+  };
 }
 
 async function clearSecurityForIp(ip) {

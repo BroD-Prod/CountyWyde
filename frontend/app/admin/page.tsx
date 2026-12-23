@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useAlert } from "../components/AlertProvider";
 import Link from "next/link";
 import AdminMoveCounty, { type AdminFetch } from "../components/AdminMoveCounty";
+import AdminTotpSetup from "../components/AdminTotpSetup";
 
 type PendingAccount = {
   id: number;
@@ -73,6 +74,8 @@ type AccessState =
   | "not-admin"
   | "reauth"
   | "password-change"
+  | "totp-setup"
+  | "access-required"
   | "ready";
 
 const ACCESS_CODES: Record<string, AccessState> = {
@@ -81,6 +84,9 @@ const ACCESS_CODES: Record<string, AccessState> = {
   admin_key_disabled: "not-admin",
   admin_reauth_required: "reauth",
   password_change_required: "password-change",
+  admin_totp_setup_required: "totp-setup",
+  admin_access_required: "access-required",
+  admin_access_mismatch: "access-required",
 };
 
 type AuditEntry = {
@@ -106,6 +112,8 @@ const ACTION_LABELS: Record<string, string> = {
   "embed_origin.revoke": "Revoked embed site",
   "admin.grant": "Granted admin",
   "admin.revoke": "Removed admin",
+  "admin.totp_enroll": "Set up authenticator app",
+  "admin.totp_reset": "Reset authenticator app",
 };
 
 export default function AdminPage() {
@@ -330,6 +338,20 @@ export default function AdminPage() {
     },
     [adminFetch, loadAuditLog, showAlert],
   );
+
+  if (access === "totp-setup") {
+    return (
+      <AdminTotpSetup
+        adminFetch={adminFetch}
+        adminName={adminName}
+        onDone={() => {
+          showAlert("Authenticator app set up. You'll use it every time you sign in.", "success");
+          setAccess("ready");
+        }}
+        onSignOut={signOut}
+      />
+    );
+  }
 
   if (access !== "ready") {
     return <AccessGate access={access} adminName={adminName} onSignOut={signOut} />;
@@ -715,13 +737,13 @@ export default function AdminPage() {
 }
 
 const GATE_COPY: Record<
-  Exclude<AccessState, "ready">,
+  Exclude<AccessState, "ready" | "totp-setup">,
   { title: string; body: string }
 > = {
   checking: { title: "Checking access…", body: "" },
   "signed-out": {
     title: "Admin sign-in required",
-    body: "Sign in with your administrator account (password and emailed code), then come back to this page.",
+    body: "Sign in with your administrator account (password and authenticator app), then come back to this page.",
   },
   "not-admin": {
     title: "Not authorized",
@@ -735,6 +757,10 @@ const GATE_COPY: Record<
     title: "Change your password first",
     body: "Your account is using a temporary password. Set a new one before using admin tools.",
   },
+  "access-required": {
+    title: "Use the protected admin address",
+    body: "Admin tools only work through CountyWyde's Cloudflare-protected admin address, signed in with your own work account. Open the admin page from there.",
+  },
 };
 
 function AccessGate({
@@ -742,7 +768,7 @@ function AccessGate({
   adminName,
   onSignOut,
 }: {
-  access: Exclude<AccessState, "ready">;
+  access: Exclude<AccessState, "ready" | "totp-setup">;
   adminName: string;
   onSignOut: (nextPath?: string) => Promise<void>;
 }) {
