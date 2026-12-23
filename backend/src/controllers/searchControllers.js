@@ -6,6 +6,8 @@ const { readChunks } = require("../lib/uploadStore");
 const helperController = require("./helperController");
 const { normalizeCounty, isRegisteredState } = require("../lib/countyRegistry");
 const db = require("../lib/db");
+const { applyRecencyBias, formatDate } = require("../lib/recency");
+const searchCache = require("../lib/searchCache");
 
 const genAi = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
 const MAX_JSON_BYTES = 1 * 1024 * 1024;
@@ -204,7 +206,7 @@ function isRelevant(match, promptTermCount) {
  * anything that clears neither relevance threshold. Returns [] when nothing
  * is relevant, which the caller answers with "I do not have that information".
  */
-function fuseMatches(vectorMatches, lexicalMatches, prompt, max = 5) {
+function fuseMatches(vectorMatches, lexicalMatches, prompt, max = 5, now = Date.now()) {
   const promptTerms = [...new Set(contentTokens(prompt))];
   const fused = new Map();
 
@@ -232,7 +234,7 @@ function fuseMatches(vectorMatches, lexicalMatches, prompt, max = 5) {
     const entry = entryFor(match.record);
     entry.score += LEXICAL_RRF_WEIGHT / (RRF_K + rank + 1);
     entry.lexicalScore = Math.max(entry.lexicalScore, match.score || 0);
-    entry.promptCoverage = match.coverage;
+    entry.promptCoverage = match.coverage ?? null;
   });
 
   for (const entry of fused.values()) {
@@ -245,8 +247,14 @@ function fuseMatches(vectorMatches, lexicalMatches, prompt, max = 5) {
     }
   }
 
-  return Array.from(fused.values())
-    .filter((entry) => isRelevant(entry, promptTerms.length))
+  // Relevance is judged before the recency bias, so freshness only reorders
+  // chunks that already qualify as evidence; it never lets in a weak one.
+  const relevant = Array.from(fused.values()).filter((entry) =>
+    isRelevant(entry, promptTerms.length),
+  );
+  applyRecencyBias(relevant, now);
+
+  return relevant
     .sort(
       (a, b) =>
         b.score - a.score ||
@@ -350,6 +358,7 @@ function buildEvidenceItems(matches) {
       originalFileName:
         String(record.originalFileName || record.source || "") || null,
       parsedType: record.parsedType || null,
+      documentDate: formatDate(match.documentDate),
       videoId: record.videoId || null,
       chunkIndex,
       chunkCount,
@@ -564,21 +573,35 @@ async function postSearch(req, res) {
       return;
     }
 
+    // Popular questions in this county are answered from Redis when the
+    // county's documents haven't changed since the answer was computed.
+    const cacheEntry = await searchCache.lookup({ county, state, prompt });
+    if (cacheEntry.hit) {
+      res.setHeader("X-Cache", "HIT");
+      res.statusCode = 200;
+      res.end(JSON.stringify(cacheEntry.hit));
+      return;
+    }
+    const respond = async (body) => {
+      await cacheEntry.store(body);
+      res.setHeader("X-Cache", "MISS");
+      res.statusCode = 200;
+      res.end(JSON.stringify(body));
+    };
+
     const countyUploads = await readChunks({ county, state });
     const rankedMatches = await rankHybrid(countyUploads, prompt, MAX_VECTOR, {
       county,
       state,
     });
 
-    // rankHybrid already dropped everything below the relevance thresholds.
+    // rankHybrid already dropped everything below the relevance thresholds
+    // (judged before the recency bias).
     if (rankedMatches.length === 0) {
-      res.statusCode = 200;
-      res.end(
-        JSON.stringify({
-          result: "I do not have that information.",
-          sources: [],
-        })
-      );
+      await respond({
+        result: "I do not have that information.",
+        sources: [],
+      });
       return;
     }
 
@@ -593,14 +616,18 @@ async function postSearch(req, res) {
     1. STRICT PARAPHRASING: You must completely rephrase the information using your own words, sentence structures, and vocabulary. Never copy blocks of text directly from the source. 
     2. FACTUAL RIGOR: Remain 100% faithful to the facts in the provided context. Do not invent details or bring in outside knowledge.
     3. FALLBACK: If the context does not contain information to answer the prompt, reply exactly: "I do not have that information."
-    4. STYLE: Present the summary in a professional, objective tone.`,
+    4. STYLE: Present the summary in a professional, objective tone.
+    5. RECENCY: Sources are listed with dates. When sources disagree or an item has been updated (fees, budgets, schedules, officials, ordinances), give the information from the most recent source and say which date it is as of. Mention older information only when it is clearly still relevant, and label it as older.`,
       generationConfig: {
         temperature: 0.4,
       },
     });
 
     const contextText = evidenceItems
-      .map((item) => `[Source: ${item.source}]\n${item.text}`)
+      .map(
+        (item) =>
+          `[Source: ${item.source}${item.documentDate ? ` | Date: ${item.documentDate}` : ""}]\n${item.text}`,
+      )
       .join("\n\n");
     const groundedPrompt = `Context:\n${contextText}\n\nQuestion: ${prompt}`;
 
@@ -627,6 +654,7 @@ async function postSearch(req, res) {
           item.source ||
           null,
         parsedType: item.parsedType || null,
+        documentDate: item.documentDate,
         ...(videoTimestampLink
           ? {
             timestamp: videoTimestampLink.timestamp,
@@ -639,13 +667,10 @@ async function postSearch(req, res) {
       };
     });
 
-    res.statusCode = 200;
-    res.end(
-      JSON.stringify({
-        result: resultText,
-        sources: responseSources,
-      })
-    );
+    await respond({
+      result: resultText,
+      sources: responseSources,
+    });
   } catch (error) {
     res.statusCode = error.message === "Payload too large" ? 413 : 400;
     res.end(JSON.stringify({ error: error.message || "Bad Request" }));

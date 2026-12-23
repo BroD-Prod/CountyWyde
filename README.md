@@ -20,6 +20,25 @@ Environment variables:
 | `DOCUMENT_MONITOR_ENABLED` | `true` | Set to `false` to stop the scheduled website checks on this instance. |
 | `INTEGRATIONS_ALLOW_PRIVATE_URLS` | `false` | Dev/test only (ignored in production): lets monitored URLs point at localhost. |
 
+The push API also accepts an optional `documentDate` (e.g. `"2026-11-04"`) so search knows how current a document is.
+
+## Search freshness and caching
+
+**Recency bias.** Among comparably relevant documents, newer ones rank higher (`backend/src/lib/recency.js`). A document's date is, in order of preference: the push API's `documentDate`, a date in the file name (`2024-03-12 Agenda.pdf`, `Minutes March 2024.pdf`, `FY2025 Budget.pdf`), the county website's `Last-Modified` header, or when it was added. The bias is bounded, so a clearly better match from an older document still wins. The answer model is given each source's date and told to report the most recent information when sources disagree, and the search results show each source's date.
+
+**Popular-query cache.** With `REDIS_URL` set, answers to each county's popular questions are cached in Redis (`backend/src/lib/searchCache.js`). Popularity is counted per county + state, and a question is cached only after it has been asked `SEARCH_CACHE_MIN_HITS` times in that county within the past one to two weeks. Any upload, delete, push-API call or website-monitor update for a county invalidates that county's cached answers immediately. Queries are stored only as hashes. If Redis is unset, down or slow, search works normally without the cache. The `X-Cache: HIT|MISS` response header shows which path served a request.
+
+For local development: `docker run -d --name countywyde-redis -p 6379:6379 redis:7-alpine`, then set `REDIS_URL=redis://127.0.0.1:6379` in `backend/.env`.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `SEARCH_RECENCY_WEIGHT` | `0.3` | 0–1. The most an old document's score can be reduced by its age (0 turns the bias off). |
+| `SEARCH_RECENCY_HALF_LIFE_DAYS` | `365` | How quickly that reduction grows with age. |
+| `REDIS_URL` | _unset_ | Redis connection string. Unset = no cache. |
+| `SEARCH_CACHE_ENABLED` | `true` | Set to `false` to turn the cache off without removing `REDIS_URL`. |
+| `SEARCH_CACHE_MIN_HITS` | `3` | How many times a county must ask a question before its answer is cached. |
+| `SEARCH_CACHE_TTL_SECONDS` | `21600` | How long a cached answer lives (6 h) if the county's documents don't change. |
+
 ## Public frontend URL
 
 Use the public frontend URL, not the backend API endpoint.
