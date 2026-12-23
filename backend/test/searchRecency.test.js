@@ -9,7 +9,9 @@ delete process.env.SEARCH_RECENCY_HALF_LIFE_DAYS;
 
 const {
   dateFromName,
+  knownDocumentDate,
   documentDate,
+  applyRecencyBias,
   recencyFactor,
   formatDate,
 } = require("../src/lib/recency");
@@ -144,4 +146,50 @@ test("recency never lets an irrelevant recent document past the relevance gate",
   );
   assert.deepEqual(ranked.map((m) => m.record.id), ["old"]);
   assert.ok(ranked[0].relevanceScore >= ranked[0].score);
+});
+
+test("knownDocumentDate ignores the ingest time", () => {
+  const undated = { source: "notes.pdf", createdAt: "2026-11-01T00:00:00.000Z" };
+  assert.equal(knownDocumentDate(undated, NOW), null);
+  assert.equal(formatDate(documentDate(undated, NOW)), "2026-11-01");
+  assert.equal(
+    formatDate(knownDocumentDate({ ...undated, metadata: { publishedAt: "2025-05-05T00:00:00Z" } }, NOW)),
+    "2025-05-05",
+  );
+});
+
+test("an undated document gets the average factor of the dated ones, not a brand-new boost", () => {
+  const matches = [
+    { record: rec("a", "Fee Schedule 2026.pdf", "x"), score: 1 },
+    { record: rec("b", "Fee Schedule 2019.pdf", "x"), score: 1 },
+    { record: rec("u", "Signed Agreement.pdf", "x"), score: 1 }, // ingested last month
+  ];
+  applyRecencyBias(matches, NOW);
+  const [a, b, u] = matches;
+
+  assert.ok(Math.abs(u.score - (a.score + b.score) / 2) < 1e-12);
+  assert.ok(u.score < a.score && u.score > b.score);
+  assert.equal(u.documentDate, null, "no fake date shown to the model or user");
+});
+
+test("with no dated documents in the set, recency changes nothing", () => {
+  const matches = [
+    { record: rec("u1", "Agreement.pdf", "x"), score: 0.5 },
+    { record: rec("u2", "Form.pdf", "x"), score: 0.4 },
+  ];
+  applyRecencyBias(matches, NOW);
+  assert.deepEqual(matches.map((m) => m.score), [0.5, 0.4]);
+});
+
+test("a slightly more relevant dated document beats an undated one ingested recently", () => {
+  const fees = rec("fees", "FEE-SCHEDULE-2025.pdf", "recording fees deed");
+  const agreement = rec("agr", "2600-154-A-Agreement_Signed.pdf", "agreement recording", "2026-11-20T00:00:00.000Z");
+  const ranked = fuseMatches(
+    [{ record: fees, score: 0.6 }, { record: agreement, score: 0.58 }],
+    [],
+    "How much does it cost to record a deed?",
+    5,
+    NOW,
+  );
+  assert.equal(ranked[0].record.id, "fees");
 });

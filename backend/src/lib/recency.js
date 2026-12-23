@@ -90,22 +90,30 @@ function parseDate(value) {
 }
 
 /**
- * Best guess at when a chunk's document was current, most trustworthy first:
+ * When a chunk's document was current, from what the document itself says,
+ * most trustworthy first:
  *   1. metadata.documentDate  - set explicitly by the county (push API)
  *   2. a date in the file name - usually the meeting/publication date
  *   3. metadata.publishedAt   - the county website's Last-Modified header
- *   4. createdAt              - when CountyWyde ingested it
+ * Returns null when none is known. The ingest time is deliberately not used:
+ * it says when CountyWyde received the file, not how current it is, and
+ * would make every undated file look brand new.
  */
-function documentDate(record, now = Date.now()) {
+function knownDocumentDate(record, now = Date.now()) {
   if (!record) return null;
   const metadata = record.metadata || {};
   return (
     parseDate(metadata.documentDate) ||
     dateFromName(record.originalFileName || record.source, now) ||
     dateFromName(metadata.name, now) ||
-    parseDate(metadata.publishedAt) ||
-    parseDate(record.createdAt)
+    parseDate(metadata.publishedAt)
   );
+}
+
+/** knownDocumentDate, falling back to createdAt (when CountyWyde ingested it). */
+function documentDate(record, now = Date.now()) {
+  if (!record) return null;
+  return knownDocumentDate(record, now) || parseDate(record.createdAt);
 }
 
 /** Multiplier in [1 - weight, 1]: 1 for today, halving the penalty-free share every half-life. */
@@ -118,17 +126,31 @@ function recencyFactor(date, now = Date.now(), settings = recencySettings()) {
 
 /**
  * Scale each match's score by its document's recency. Keeps the unbiased
- * score as relevanceScore (used for the "no answer" confidence cutoff) and
- * records the date used so it can be shown to the model and the user.
+ * score as relevanceScore and records the date used (null when the document
+ * has no known date) so it can be shown to the model and the user.
+ *
+ * A match with no known date gets the average factor of the dated matches
+ * in the same set: neither boosted nor penalized against what it competes
+ * with. (A factor of 1 would rank it as if published today.)
  */
 function applyRecencyBias(matches, now = Date.now()) {
   const settings = recencySettings();
-  for (const match of matches) {
-    const date = documentDate(match.record, now);
+  const dated = matches.map((match) => knownDocumentDate(match.record, now));
+  const datedFactors = dated
+    .filter(Boolean)
+    .map((date) => recencyFactor(date, now, settings));
+  const neutralFactor =
+    datedFactors.length > 0
+      ? datedFactors.reduce((sum, factor) => sum + factor, 0) / datedFactors.length
+      : 1;
+
+  matches.forEach((match, index) => {
+    const date = dated[index];
     match.relevanceScore = match.score;
     match.documentDate = date;
-    match.score = match.score * recencyFactor(date, now, settings);
-  }
+    match.score =
+      match.score * (date ? recencyFactor(date, now, settings) : neutralFactor);
+  });
   return matches;
 }
 
@@ -138,6 +160,7 @@ function formatDate(date) {
 
 module.exports = {
   dateFromName,
+  knownDocumentDate,
   documentDate,
   recencyFactor,
   applyRecencyBias,
