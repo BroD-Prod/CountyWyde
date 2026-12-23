@@ -1,4 +1,16 @@
 const db = require("./db");
+const { invalidateCounty } = require("./searchCache");
+
+// Every write below changes what a county's search would return, so it also
+// invalidates that county's cached search answers.
+async function invalidateCounties(rows) {
+  const seen = new Map();
+  for (const row of rows) {
+    const key = `${String(row.state).toLowerCase()}|${String(row.county).toLowerCase()}`;
+    if (!seen.has(key)) seen.set(key, row);
+  }
+  await Promise.all([...seen.values()].map((row) => invalidateCounty(row.county, row.state)));
+}
 
 // ---------------------------------------------------------------------------
 // Row ↔ chunk object conversion
@@ -150,6 +162,7 @@ async function insertChunks(chunks) {
       );
     }
   });
+  await invalidateCounties(rows);
 }
 
 // County names repeat across states (Washington County exists in ~30), so
@@ -178,6 +191,7 @@ async function updateChunkEmbedding(id, embedding, county, state) {
   await db
     .prepare(`UPDATE upload_chunks SET embedding = ? WHERE id = ? AND ${where.sql}`)
     .run(value, id, ...where.params);
+  await invalidateCounty(county, state);
 }
 
 /**
@@ -192,6 +206,7 @@ async function deleteChunksById(id, county, state) {
   const result = await db
     .prepare(`DELETE FROM upload_chunks WHERE id = ? AND ${where.sql}`)
     .run(id, ...where.params);
+  if (result.changes > 0) await invalidateCounty(county, state);
   return result.changes;
 }
 
@@ -207,6 +222,7 @@ async function deleteChunksBySource(source, county, state) {
   const result = await db
     .prepare(`DELETE FROM upload_chunks WHERE LOWER(source) = LOWER(?) AND ${where.sql}`)
     .run(source, ...where.params);
+  if (result.changes > 0) await invalidateCounty(county, state);
   return result.changes;
 }
 

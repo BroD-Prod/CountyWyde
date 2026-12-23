@@ -33,6 +33,13 @@ const SUPPORTED_MIME_TYPES = new Set([
   "application/csv",
 ]);
 
+// Normalize a date-ish value (Date, ISO string, HTTP-date) to ISO, or null.
+function toIsoDate(value) {
+  if (!value) return null;
+  const date = value instanceof Date ? value : new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
 function createId() {
   // random (not time-based) so document/video ids can't be enumerated or guessed
   return crypto.randomUUID();
@@ -215,6 +222,8 @@ async function buildRecords({
   state,
   sourceName,
   sourceUrl,
+  documentDate,
+  publishedAt,
 }) {
   if (!buffer?.length) {
     throw new Error(`Empty file: ${name || "unknown file"}`);
@@ -236,6 +245,11 @@ async function buildRecords({
     // Lets search results link back to the county's own copy of the file.
     parsed.metadata = { ...parsed.metadata, sourceUrl };
   }
+  // Dates used by search to prefer recent documents (see lib/recency.js).
+  const explicitDate = toIsoDate(documentDate);
+  if (explicitDate) parsed.metadata = { ...parsed.metadata, documentDate: explicitDate };
+  const published = toIsoDate(publishedAt);
+  if (published) parsed.metadata = { ...parsed.metadata, publishedAt: published };
 
   let documentMetadata = null;
   if (parsed.parsedType === "pdf") {
@@ -340,6 +354,7 @@ module.exports = {
   normalizeChunkText,
   mimeFromName,
   resolveMimeType,
+  toIsoDate,
   buildRecords,
   embedRecords,
   storeRecords,
