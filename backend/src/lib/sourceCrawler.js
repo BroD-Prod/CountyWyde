@@ -301,6 +301,7 @@ async function processDocument(source, docUrl, existing) {
       state: source.state,
       sourceName,
       sourceUrl: docUrl,
+      publishedAt: cacheFields.lastModified,
       replace: Boolean(existing?.content_hash),
     });
   } catch (error) {

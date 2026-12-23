@@ -7,12 +7,26 @@ import { useSearchParams } from "next/navigation";
 import { useAlert } from "./components/AlertProvider";
 import Loading from "./components/Loading";
 
+// "2024-03-12" -> "Mar 12, 2024" (dates are calendar days, so format in UTC).
+function formatSourceDate(value?: string | null) {
+  if (!value) return null;
+  const date = new Date(`${value}T00:00:00Z`);
+  if (Number.isNaN(date.getTime())) return null;
+  return date.toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    timeZone: "UTC",
+  });
+}
+
 type SearchSource = {
   id: string;
   source: string;
   documentId?: string | null;
   originalFileName?: string | null;
   parsedType?: string | null;
+  documentDate?: string | null;
   videoId?: string | null;
   timestamp?: string | null;
   timestampSeconds?: number | null;
@@ -208,6 +222,7 @@ function HomePageContent() {
             ? String(s.originalFileName)
             : null,
           parsedType: s.parsedType ? String(s.parsedType) : null,
+          documentDate: s.documentDate ? String(s.documentDate) : null,
           videoId: s.videoId ? String(s.videoId) : null,
           timestamp: s.timestamp ? String(s.timestamp) : null,
           timestampSeconds:
@@ -250,6 +265,9 @@ function HomePageContent() {
           }
           if (!existing.parsedType && item.parsedType) {
             existing.parsedType = item.parsedType;
+          }
+          if (!existing.documentDate && item.documentDate) {
+            existing.documentDate = item.documentDate;
           }
           if (
             existing.timestampSeconds == null &&
@@ -470,6 +488,18 @@ function HomePageContent() {
                           }
                         >
                           {source.source}
+                          {formatSourceDate(source.documentDate) && (
+                            <span
+                              className={
+                                isEmbed
+                                  ? "ml-2 text-xs font-normal text-slate-500"
+                                  : "ml-2 text-xs font-normal text-slate-400"
+                              }
+                              title="Document date (newer documents rank higher)"
+                            >
+                              {formatSourceDate(source.documentDate)}
+                            </span>
+                          )}
                         </p>
                         {transcriptHeaderTimestamp && (
                           <details
