@@ -1,10 +1,10 @@
 const { MilvusClient, DataType } = require("@zilliz/milvus2-sdk-node");
+const { EMBEDDING_DIM, EMBEDDING_MODEL } = require("./embeddings");
 
 const MILVUS_ADDRESS = process.env.MILVUS_ADDRESS || "localhost:19530";
 const COLLECTION_NAME = "county_chunks";
 const MILVUS_ENABLED =
   String(process.env.MILVUS_ENABLED || "false").toLowerCase() === "true";
-const EMBEDDING_DIM = Number(process.env.EMBEDDING_DIM || "3072");
 
 let client = null;
 let collectionReady = false;
@@ -67,7 +67,7 @@ const COLLECTION_SCHEMA = {
       name: "embedding",
       data_type: DataType.FloatVector,
       dim: EMBEDDING_DIM,
-      description: "Gemini text-embedding-004 vector",
+      description: `${EMBEDDING_MODEL} vector`,
     },
   ],
 };

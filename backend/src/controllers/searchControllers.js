@@ -171,15 +171,23 @@ function rerankMatches(vectorMatches, lexicalMatches, prompt, max = 5) {
 }
 
 async function rankVectorWithMilvus(records, queryEmbedding, county, state, max) {
+  let hits;
   try {
-    const hits = await milvusSearch(queryEmbedding, { county, state }, max);
-    const recordMap = new Map(records.map((r) => [String(r.id), r]));
-    return hits
-      .map((hit) => ({ record: recordMap.get(hit.chunkId), score: hit.score }))
-      .filter((item) => item.record !== undefined);
-  } catch {
+    hits = await milvusSearch(queryEmbedding, { county, state }, max);
+  } catch (error) {
+    console.error("[vectorStore] search failed, using in-memory scan:", error?.message);
+    hits = null;
+  }
+
+  // Milvus disabled, unreachable or erroring: scan the county's chunks here.
+  if (hits === null) {
     return rankByVector(records, queryEmbedding, max);
   }
+
+  const recordMap = new Map(records.map((r) => [String(r.id), r]));
+  return hits
+    .map((hit) => ({ record: recordMap.get(hit.chunkId), score: hit.score }))
+    .filter((item) => item.record !== undefined);
 }
 
 async function rankHybrid(records, prompt, max = 5, { county, state } = {}) {

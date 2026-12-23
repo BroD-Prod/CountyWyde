@@ -304,7 +304,11 @@ async function removeSource(sourceName, county, state) {
   if (ids.length > 0) {
     try {
       await deleteChunks(ids);
-    } catch { }
+    } catch (milvusError) {
+      // Non-fatal: search drops hits with no Postgres row, but log it so
+      // orphaned vectors don't pile up unnoticed.
+      console.error("[vectorStore] delete failed (non-fatal):", milvusError?.message);
+    }
   }
   return deleteChunksBySource(sourceName, county, state);
 }
