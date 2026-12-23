@@ -97,6 +97,22 @@ Example:
 https://your-countywyde-site.com/
 ```
 
+## Hosting the frontend and API on separate addresses
+
+Sign-in uses `SameSite=Strict` cookies, so browsers only send them to the API when it's on the same site as the frontend. Two `*.up.railway.app` addresses are **different sites** (`up.railway.app` is a public suffix), so sign-in fails there with "2FA challenge is missing or expired". Pick one setup:
+
+- **Your own domain (preferred):** put both on it, e.g. `app.example.com` and `api.example.com`, and point `NEXT_PUBLIC_API_URL` at the API.
+- **No domain yet:** let the frontend forward `/api/*` to the backend (`frontend/proxy.ts`), so the browser only talks to the frontend.
+
+| Service | Variable | Value |
+| --- | --- | --- |
+| Frontend | `BACKEND_URL` | The backend's address, e.g. `https://backend-xyz.up.railway.app`. Turns on the `/api` forwarding. |
+| Frontend | `NEXT_PUBLIC_API_URL`, `NEXT_PUBLIC_API_BASE` | `/api` (used at build time: redeploy the frontend after changing them). |
+| Both | `PROXY_SHARED_SECRET` | The same random value on both (`openssl rand -hex 32`, at least 32 characters). The frontend sends each visitor's IP with it, and the backend trusts that IP only when the secret matches. Without it, every visitor shares one rate limit. |
+| Backend | `FRONTEND_ORIGIN` | Unchanged: the frontend's public URL. |
+
+The backend stays reachable at its own address for the embed widget, the push API and scripts.
+
 ## Iframe embed pattern
 
 A county website can embed the search UI by setting the `embed` query parameter and passing the county/state values.

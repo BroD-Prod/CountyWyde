@@ -194,6 +194,35 @@ test("TOTP secrets are encrypted and bound to their account", () => {
 
 // --- Client IP -------------------------------------------------------------
 
+test("client IP: the frontend proxy's header counts only with the shared secret", () => {
+  const req = (socket, headers = {}) => ({ socket: { remoteAddress: socket }, headers });
+  const secret = "s".repeat(40);
+  const proxied = (sentSecret, ip = "203.0.113.9") =>
+    req("10.0.0.2", { "x-countywyde-client-ip": ip, "x-countywyde-proxy-secret": sentSecret });
+  try {
+    process.env.TRUST_PROXY = "none";
+
+    // Not configured: the header is ignored, even with a matching value.
+    delete process.env.PROXY_SHARED_SECRET;
+    assert.equal(getClientIp(proxied(secret)), "10.0.0.2");
+
+    process.env.PROXY_SHARED_SECRET = secret;
+    assert.equal(getClientIp(proxied(secret)), "203.0.113.9");
+    assert.equal(getClientIp(proxied("wrong")), "10.0.0.2", "wrong secret");
+    assert.equal(getClientIp(proxied("")), "10.0.0.2", "missing secret");
+    assert.equal(getClientIp(req("10.0.0.2", { "x-countywyde-client-ip": "203.0.113.9" })), "10.0.0.2");
+    assert.equal(getClientIp(proxied(secret, "not-an-ip")), "10.0.0.2", "invalid address");
+    assert.equal(getClientIp(proxied(secret, "::ffff:198.51.100.4")), "198.51.100.4");
+
+    // A short secret is treated as not configured.
+    process.env.PROXY_SHARED_SECRET = "short";
+    assert.equal(getClientIp(proxied("short")), "10.0.0.2");
+  } finally {
+    delete process.env.TRUST_PROXY;
+    delete process.env.PROXY_SHARED_SECRET;
+  }
+});
+
 test("client IP: proxy headers are ignored unless a proxy is trusted", () => {
   const req = (socket, headers = {}) => ({ socket: { remoteAddress: socket }, headers });
   const spoof = { "x-forwarded-for": "1.1.1.1", "cf-connecting-ip": "2.2.2.2" };

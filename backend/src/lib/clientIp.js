@@ -19,6 +19,7 @@
 //                        CF-Connecting-IP header Cloudflare sets. A request
 //                        that did not come through Cloudflare cannot set it.
 const net = require("node:net");
+const crypto = require("node:crypto");
 
 // Published at https://www.cloudflare.com/ips-v4/ and /ips-v6/ (checked
 // 2026-12-10). They change rarely; add new ranges with
@@ -107,7 +108,25 @@ function isTrustedCloudflareHop(ip) {
   return config().cloudflareList.check(normalized, net.isIP(normalized) === 6 ? "ipv6" : "ipv4");
 }
 
+// The frontend's /api proxy (frontend/proxy.ts) sends the visitor's address
+// in X-CountyWyde-Client-IP together with PROXY_SHARED_SECRET. Without this,
+// every proxied request would look like it came from the frontend server,
+// so all visitors would share one rate limit. The header is believed only
+// with the right secret, so a client can't pick its own address.
+function proxiedClientIp(req) {
+  const secret = String(process.env.PROXY_SHARED_SECRET || "");
+  if (secret.length < 32) return "";
+  const sent = String(req?.headers?.["x-countywyde-proxy-secret"] || "");
+  const a = crypto.createHash("sha256").update(sent).digest();
+  const b = crypto.createHash("sha256").update(secret).digest();
+  if (!crypto.timingSafeEqual(a, b)) return "";
+  return normalizeIp(req?.headers?.["x-countywyde-client-ip"]);
+}
+
 function getClientIp(req) {
+  const proxied = proxiedClientIp(req);
+  if (proxied) return proxied;
+
   const { trustOneHop, cloudflare } = config();
   let ip = normalizeIp(req?.socket?.remoteAddress);
 
