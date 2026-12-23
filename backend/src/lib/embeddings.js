@@ -1,68 +1,30 @@
 const { GoogleGenerativeAI } = require("@google/generative-ai");
 
-const DEFAULT_EMBEDDING_MODELS = [
-  "text-embedding-004",
-  "embedding-001",
-  "gemini-embedding-001",
-];
+// One model, pinned. Vectors from different models live in different spaces
+// (and often have different lengths), so silently falling back to another
+// model would make new chunks unsearchable against existing ones. Changing
+// EMBEDDING_MODEL means re-embedding everything (npm run backfill:embeddings).
 const EMBEDDING_MODEL =
-  (process.env.EMBEDDING_MODEL || "").trim() || DEFAULT_EMBEDDING_MODELS[0];
+  (process.env.EMBEDDING_MODEL || "").trim() || "gemini-embedding-001";
+// Must match the Milvus collection's vector dim (milvusClient.js reads this).
+const EMBEDDING_DIM = Number(process.env.EMBEDDING_DIM || "3072");
 const EMBEDDING_MAX_CHARS = 8000;
 
-let cachedClient = null;
-const modelCache = new Map();
-let activeEmbeddingModel = EMBEDDING_MODEL;
+let cachedModel = null;
 
-function getEmbeddingClient() {
-  if (cachedClient) {
-    return cachedClient;
+function getEmbeddingModel() {
+  if (cachedModel) {
+    return cachedModel;
   }
 
   if (!process.env.GEMINI_API_KEY) {
     throw new Error("Missing GEMINI_API_KEY for embeddings");
   }
 
-  cachedClient = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-  return cachedClient;
-}
-
-function getEmbeddingModel(modelName) {
-  if (modelCache.has(modelName)) {
-    return modelCache.get(modelName);
-  }
-
-  const model = getEmbeddingClient().getGenerativeModel({ model: modelName });
-  modelCache.set(modelName, model);
-  return model;
-}
-
-function getEmbeddingModelCandidates() {
-  const configured = (process.env.EMBEDDING_MODEL || "").trim();
-  const ordered = [];
-
-  if (activeEmbeddingModel) {
-    ordered.push(activeEmbeddingModel);
-  }
-
-  if (configured) {
-    ordered.push(configured);
-  }
-
-  for (const fallback of DEFAULT_EMBEDDING_MODELS) {
-    ordered.push(fallback);
-  }
-
-  return [...new Set(ordered)];
-}
-
-function isUnavailableModelError(error) {
-  const message = String(error?.message || "").toLowerCase();
-  return (
-    message.includes("404") ||
-    message.includes("not found") ||
-    message.includes("not supported") ||
-    message.includes("unknown model")
-  );
+  cachedModel = new GoogleGenerativeAI(
+    process.env.GEMINI_API_KEY,
+  ).getGenerativeModel({ model: EMBEDDING_MODEL });
+  return cachedModel;
 }
 
 async function embedText(text, maxChars = EMBEDDING_MAX_CHARS) {
@@ -71,35 +33,27 @@ async function embedText(text, maxChars = EMBEDDING_MAX_CHARS) {
     return null;
   }
 
-  const attemptErrors = [];
-
-  for (const modelName of getEmbeddingModelCandidates()) {
-    const model = getEmbeddingModel(modelName);
-
-    try {
-      const response = await model.embedContent(input);
-      const values = response?.embedding?.values;
-      if (!Array.isArray(values) || values.length === 0) {
-        throw new Error("Embedding provider returned an empty vector");
-      }
-
-      activeEmbeddingModel = modelName;
-      return values;
-    } catch (error) {
-      const message = error?.message || "Unknown embedding error";
-      attemptErrors.push(`${modelName}: ${message}`);
-
-      if (isUnavailableModelError(error)) {
-        continue;
-      }
-
-      throw new Error(`Embedding request failed (${modelName}): ${message}`);
-    }
+  let values;
+  try {
+    const response = await getEmbeddingModel().embedContent(input);
+    values = response?.embedding?.values;
+  } catch (error) {
+    throw new Error(
+      `Embedding request failed (${EMBEDDING_MODEL}): ${error?.message || "Unknown embedding error"}`,
+    );
   }
 
-  throw new Error(
-    `Embedding request failed. Tried models: ${getEmbeddingModelCandidates().join(", ")}. Errors: ${attemptErrors.join(" | ")}`,
-  );
+  if (!Array.isArray(values) || values.length === 0) {
+    throw new Error(`Embedding provider returned an empty vector (${EMBEDDING_MODEL})`);
+  }
+
+  if (values.length !== EMBEDDING_DIM) {
+    throw new Error(
+      `Embedding model ${EMBEDDING_MODEL} returned ${values.length} dimensions but EMBEDDING_DIM is ${EMBEDDING_DIM}; set EMBEDDING_DIM to match`,
+    );
+  }
+
+  return values;
 }
 
 async function mapWithConcurrency(items, concurrency, worker) {
@@ -166,6 +120,7 @@ function cosineSimilarity(a, b) {
 
 module.exports = {
   EMBEDDING_MODEL,
+  EMBEDDING_DIM,
   EMBEDDING_MAX_CHARS,
   embedText,
   mapWithConcurrency,

@@ -11,12 +11,30 @@ const searchCache = require("../lib/searchCache");
 
 const genAi = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
 const MAX_JSON_BYTES = 1 * 1024 * 1024;
+// Retrieval: BM25 (lexical) and cosine (vector) each produce a ranked list,
+// fused with reciprocal rank fusion. RRF only uses rank, so the two scales
+// never get added together; whether a chunk is relevant at all is decided
+// separately, by the absolute thresholds below.
 const RRF_K = 60;
 const MAX_LEXICAL = 10;
 const MAX_VECTOR = 10;
-const MIN_CONFIDENCE_SCORE = 1 / (RRF_K + MAX_LEXICAL + 1);
-const VECTOR_RRF_WEIGHT = 1.2;
-const LEXICAL_RRF_WEIGHT = 0.45;
+const VECTOR_RRF_WEIGHT = 1;
+const LEXICAL_RRF_WEIGHT = 1;
+const BM25_K1 = 1.2;
+const BM25_B = 0.75;
+// A chunk is evidence only if it clears at least one of these. Calibrated on
+// gemini-embedding-001 against county documents: on-topic questions scored
+// 0.60-0.76, off-topic ones 0.49-0.51. Re-check if EMBEDDING_MODEL changes.
+const MIN_VECTOR_SIMILARITY = Number(
+  process.env.SEARCH_MIN_VECTOR_SIMILARITY || "0.55",
+);
+// Share of the question's content words (stopwords removed) found in a chunk,
+// and, for questions with several content words, at least this many of them:
+// one incidental shared word ("capital" in a budget) is not a match.
+const MIN_LEXICAL_COVERAGE = Number(
+  process.env.SEARCH_MIN_LEXICAL_COVERAGE || "0.5",
+);
+const MIN_LEXICAL_MATCHED_TERMS = 2;
 const MAX_EVIDENCE_CHUNKS = 8;
 const MAX_EVIDENCE_PER_SOURCE = 3;
 
@@ -69,23 +87,84 @@ function tokenize(text) {
     .filter(Boolean);
 }
 
-function rankByOverlap(records, prompt, max = 5) {
-  const promptTokens = new Set(tokenize(prompt));
+// Function words that match almost every chunk and say nothing about topic.
+const STOPWORDS = new Set(
+  (
+    "a about also an and any are as at be been but by can could did do doe " +
+    "does for from " +
+    "get had ha has have how i if in into is it its many me more much my " +
+    "no not of on or " +
+    "our please should so some than that the their them there these they thi " +
+    "this to u us wa was we were what when where which who whom why will " +
+    "with would you your"
+  ).split(" "),
+);
 
-  return records
-    .map((record) => {
-      const recordTokens = tokenize(
-        `${record.source || ""} ${record.text || ""}`
-      );
+function contentTokens(text) {
+  return tokenize(text).filter(
+    (token) => token.length > 1 && !STOPWORDS.has(token),
+  );
+}
+
+function recordSearchText(record) {
+  return `${record.source || ""} ${record.text || ""}`;
+}
+
+function promptTermsCoverage(promptTerms, recordTokenSet) {
+  if (promptTerms.length === 0) {
+    return 0;
+  }
+  let matched = 0;
+  for (const term of promptTerms) {
+    if (recordTokenSet.has(term)) {
+      matched += 1;
+    }
+  }
+  return matched / promptTerms.length;
+}
+
+// Okapi BM25 over the county's chunks. Unlike a raw overlap count it doesn't
+// reward long chunks for repeating a word, and rare terms ("deed") outweigh
+// common ones ("county").
+function rankByBm25(records, prompt, max = 5) {
+  const promptTerms = [...new Set(contentTokens(prompt))];
+  if (promptTerms.length === 0 || records.length === 0) {
+    return [];
+  }
+
+  const docs = records.map((record) => {
+    const tokens = contentTokens(recordSearchText(record));
+    const tf = new Map();
+    for (const token of tokens) {
+      tf.set(token, (tf.get(token) || 0) + 1);
+    }
+    return { record, tf, length: tokens.length };
+  });
+
+  const avgLength =
+    docs.reduce((sum, doc) => sum + doc.length, 0) / docs.length || 1;
+  const idf = new Map(
+    promptTerms.map((term) => {
+      const df = docs.filter((doc) => doc.tf.has(term)).length;
+      return [term, Math.log(1 + (docs.length - df + 0.5) / (df + 0.5))];
+    }),
+  );
+
+  return docs
+    .map(({ record, tf, length }) => {
       let score = 0;
-
-      for (const token of recordTokens) {
-        if (promptTokens.has(token)) {
-          score += 1;
+      let matched = 0;
+      for (const term of promptTerms) {
+        const freq = tf.get(term) || 0;
+        if (freq === 0) {
+          continue;
         }
+        matched += 1;
+        score +=
+          (idf.get(term) * freq * (BM25_K1 + 1)) /
+          (freq + BM25_K1 * (1 - BM25_B + (BM25_B * length) / avgLength));
       }
-
-      return { record, score };
+      return { record, score, coverage: matched / promptTerms.length };
     })
     .filter((item) => item.score > 0)
     .sort((a, b) => b.score - a.score)
@@ -111,129 +190,122 @@ function rankByVector(records, queryEmbedding, max = 5) {
     .slice(0, max);
 }
 
-function rerankMatches(vectorMatches, lexicalMatches, prompt, max = 5, now = Date.now()) {
-  const promptTokens = tokenize(prompt).filter((token) => token.length > 2);
-  const scores = new Map();
+function isRelevant(match, promptTermCount) {
+  if (match.vectorScore >= MIN_VECTOR_SIMILARITY) {
+    return true;
+  }
+  const matchedTerms = Math.round(match.promptCoverage * promptTermCount);
+  return (
+    match.promptCoverage >= MIN_LEXICAL_COVERAGE &&
+    matchedTerms >= Math.min(MIN_LEXICAL_MATCHED_TERMS, promptTermCount)
+  );
+}
 
-  const upsert = (entry, kind, rankIndex) => {
-    const record = entry.record;
-    const current = scores.get(record.id) || {
-      record,
-      score: 0,
-      vectorScore: 0,
-      lexicalScore: 0,
-      promptCoverage: 0,
-    };
+/**
+ * Fuse the two ranked lists with weighted reciprocal rank fusion, then drop
+ * anything that clears neither relevance threshold. Returns [] when nothing
+ * is relevant, which the caller answers with "I do not have that information".
+ */
+function fuseMatches(vectorMatches, lexicalMatches, prompt, max = 5, now = Date.now()) {
+  const promptTerms = [...new Set(contentTokens(prompt))];
+  const fused = new Map();
 
-    if (kind === "vector") {
-      current.vectorScore = Math.max(current.vectorScore, entry.score || 0);
-      current.score += Math.max(entry.score || 0, 0) * VECTOR_RRF_WEIGHT;
-      current.score += 1 / (RRF_K + rankIndex + 1);
-    } else {
-      current.lexicalScore = Math.max(current.lexicalScore, entry.score || 0);
-      current.score += Math.max(entry.score || 0, 0) * LEXICAL_RRF_WEIGHT;
-      current.score += (1 / (RRF_K + rankIndex + 1)) * 0.5;
+  const entryFor = (record) => {
+    const key = String(record.id);
+    if (!fused.has(key)) {
+      fused.set(key, {
+        record,
+        score: 0,
+        vectorScore: 0,
+        lexicalScore: 0,
+        promptCoverage: null,
+      });
     }
-
-    scores.set(record.id, current);
+    return fused.get(key);
   };
 
-  vectorMatches.forEach((entry, index) => upsert(entry, "vector", index));
-  lexicalMatches.forEach((entry, index) => upsert(entry, "lexical", index));
+  vectorMatches.forEach((match, rank) => {
+    const entry = entryFor(match.record);
+    entry.score += VECTOR_RRF_WEIGHT / (RRF_K + rank + 1);
+    entry.vectorScore = Math.max(entry.vectorScore, match.score || 0);
+  });
 
-  for (const item of scores.values()) {
-    const recordTokens = new Set(
-      tokenize(`${item.record.source || ""} ${item.record.text || ""}`)
-    );
-    let overlap = 0;
+  lexicalMatches.forEach((match, rank) => {
+    const entry = entryFor(match.record);
+    entry.score += LEXICAL_RRF_WEIGHT / (RRF_K + rank + 1);
+    entry.lexicalScore = Math.max(entry.lexicalScore, match.score || 0);
+    entry.promptCoverage = match.coverage ?? null;
+  });
 
-    for (const token of promptTokens) {
-      if (recordTokens.has(token)) {
-        overlap += 1;
-      }
-    }
-
-    item.promptCoverage = overlap;
-    if (promptTokens.length > 0) {
-      item.score += (overlap / promptTokens.length) * 0.75;
+  for (const entry of fused.values()) {
+    if (entry.promptCoverage === null) {
+      // Vector-only hit: work out its word coverage for the relevance gate.
+      entry.promptCoverage = promptTermsCoverage(
+        promptTerms,
+        new Set(contentTokens(recordSearchText(entry.record))),
+      );
     }
   }
 
-  // Prefer newer documents among comparably relevant matches.
-  applyRecencyBias(Array.from(scores.values()), now);
+  // Relevance is judged before the recency bias, so freshness only reorders
+  // chunks that already qualify as evidence; it never lets in a weak one.
+  const relevant = Array.from(fused.values()).filter((entry) =>
+    isRelevant(entry, promptTerms.length),
+  );
+  applyRecencyBias(relevant, now);
 
-  return Array.from(scores.values())
-    .sort((a, b) => {
-      if (b.score !== a.score) {
-        return b.score - a.score;
-      }
-      if (b.promptCoverage !== a.promptCoverage) {
-        return b.promptCoverage - a.promptCoverage;
-      }
-      return (b.vectorScore || 0) - (a.vectorScore || 0);
-    })
+  return relevant
+    .sort(
+      (a, b) =>
+        b.score - a.score ||
+        b.promptCoverage - a.promptCoverage ||
+        b.vectorScore - a.vectorScore,
+    )
     .slice(0, max);
 }
 
-// Used when embeddings are unavailable: rank by keyword overlap, then apply
-// the same recency bias as the hybrid path.
-function rankLexicalOnly(lexicalMatches, max, now = Date.now()) {
-  const items = lexicalMatches.map((entry, index) => ({
-    record: entry.record,
-    score: 1 / (RRF_K + index + 1),
-    vectorScore: 0,
-    lexicalScore: entry.score,
-    promptCoverage: entry.score,
-  }));
-  applyRecencyBias(items, now);
-  return items.sort((a, b) => b.score - a.score).slice(0, max);
-}
-
 async function rankVectorWithMilvus(records, queryEmbedding, county, state, max) {
+  let hits;
   try {
-    const hits = await milvusSearch(queryEmbedding, { county, state }, max);
-    const recordMap = new Map(records.map((r) => [String(r.id), r]));
-    return hits
-      .map((hit) => ({ record: recordMap.get(hit.chunkId), score: hit.score }))
-      .filter((item) => item.record !== undefined);
-  } catch {
+    hits = await milvusSearch(queryEmbedding, { county, state }, max);
+  } catch (error) {
+    console.error("[vectorStore] search failed, using in-memory scan:", error?.message);
+    hits = null;
+  }
+
+  // Milvus disabled, unreachable or erroring: scan the county's chunks here.
+  if (hits === null) {
     return rankByVector(records, queryEmbedding, max);
   }
+
+  const recordMap = new Map(records.map((r) => [String(r.id), r]));
+  return hits
+    .map((hit) => ({ record: recordMap.get(hit.chunkId), score: hit.score }))
+    .filter((item) => item.record !== undefined);
 }
 
 async function rankHybrid(records, prompt, max = 5, { county, state } = {}) {
-  const lexicalMatches = rankByOverlap(records, prompt, MAX_LEXICAL * 2);
+  const lexicalMatches = rankByBm25(records, prompt, MAX_LEXICAL * 2);
 
-  let queryEmbedding = null;
+  // If embedding fails, search degrades to lexical-only rather than erroring.
   let vectorMatches = [];
   try {
-    queryEmbedding = await embedPrompt(prompt);
-    if (county && state) {
-      vectorMatches = await rankVectorWithMilvus(
-        records,
-        queryEmbedding,
-        county,
-        state,
-        MAX_VECTOR * 2
-      );
-    } else {
-      vectorMatches = rankByVector(records, queryEmbedding, MAX_VECTOR * 2);
-    }
-  } catch {
-    queryEmbedding = null;
+    const queryEmbedding = await embedPrompt(prompt);
+    vectorMatches =
+      county && state
+        ? await rankVectorWithMilvus(
+          records,
+          queryEmbedding,
+          county,
+          state,
+          MAX_VECTOR * 2,
+        )
+        : rankByVector(records, queryEmbedding, MAX_VECTOR * 2);
+  } catch (error) {
+    console.error("[search] query embedding failed, lexical only:", error?.message);
   }
 
-  if (!queryEmbedding) {
-    return rankLexicalOnly(lexicalMatches, max);
-  }
-
-  const reranked = rerankMatches(vectorMatches, lexicalMatches, prompt, max);
-
-  if (reranked.length > 0) {
-    return reranked;
-  }
-
-  return rankLexicalOnly(lexicalMatches, max);
+  return fuseMatches(vectorMatches, lexicalMatches, prompt, max);
 }
 
 function selectTopChunksPerSource(
@@ -523,12 +595,9 @@ async function postSearch(req, res) {
       state,
     });
 
-    // Judge confidence on relevance alone, before the recency bias.
-    const bestRelevance = Math.max(
-      0,
-      ...rankedMatches.map((match) => match.relevanceScore ?? match.score),
-    );
-    if (rankedMatches.length === 0 || bestRelevance < MIN_CONFIDENCE_SCORE) {
+    // rankHybrid already dropped everything below the relevance thresholds
+    // (judged before the recency bias).
+    if (rankedMatches.length === 0) {
       await respond({
         result: "I do not have that information.",
         sources: [],
@@ -611,9 +680,11 @@ async function postSearch(req, res) {
 module.exports = {
   getSearch,
   postSearch,
+  rankByBm25,
+  fuseMatches,
+  rankHybrid,
+  MIN_VECTOR_SIMILARITY,
   buildVideoTranscriptTimestampLink,
   findPdfDocumentBySource,
   resolveEmbedAccess,
-  rerankMatches,
-  rankLexicalOnly,
 };

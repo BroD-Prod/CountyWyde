@@ -14,6 +14,7 @@ const {
 
 const DEFAULT_TOP_K = 10;
 const DEFAULT_EF = 64;
+const DELETE_BATCH_SIZE = 500;
 
 /**
  * Upsert a single chunk's vector into Milvus.
@@ -114,29 +115,32 @@ async function upsertChunks(chunks, batchSize = 200) {
  * @param {number[]} queryEmbedding
  * @param {{ county: string, state: string }} filter
  * @param {number} [topK]
- * @returns {Promise<Array<{ chunkId: string, score: number, source: string }>>}
+ * @returns {Promise<Array<{ chunkId: string, score: number, source: string }> | null>}
+ *   null when Milvus is disabled or unreachable.
  */
 async function searchByVector(
   queryEmbedding,
   { county, state },
   topK = DEFAULT_TOP_K,
 ) {
-  if (!isMilvusEnabled()) {
-    return [];
-  }
-
   if (!Array.isArray(queryEmbedding) || queryEmbedding.length === 0) {
     return [];
   }
 
+  // null (not []) means "Milvus can't answer": callers fall back to an
+  // in-memory scan rather than treating it as "no similar chunks".
+  if (!isMilvusEnabled()) {
+    return null;
+  }
+
   const ready = await ensureCollection();
   if (!ready) {
-    return [];
+    return null;
   }
 
   const milvus = getClient();
   if (!milvus) {
-    return [];
+    return null;
   }
 
   const normalizedCounty = String(county || "").toLowerCase();
@@ -176,7 +180,6 @@ async function searchByVector(
  * Delete vectors for a list of chunk IDs.
  *
  * @param {string[]} chunkIds
- * @param {string} county
  * @returns {Promise<void>}
  */
 async function deleteChunks(chunkIds) {
@@ -198,17 +201,18 @@ async function deleteChunks(chunkIds) {
     return;
   }
 
-  const ids = chunkIds.map((id) => `"${String(id).replace(/"/g, '\\"')}"`);
-  const normalizedCounty = String(county || "").toLowerCase();
-  await milvus.delete({
-    collection_name: COLLECTION_NAME,
-    filter: `chunk_id in [${ids.join(", ")}]`,
-  });
-
-  await milvus.delete({
-    collection_name: COLLECTION_NAME,
-    filter: `chunk_id in [${ids.join(", ")}] && county ==="${normalizedCounty}" `,
-  });
+  // chunk_id is the primary key (a random UUID), so it alone identifies the
+  // vector; callers resolve ids within the right county/state from Postgres.
+  // Batched to keep the filter expression a reasonable size.
+  for (let i = 0; i < chunkIds.length; i += DELETE_BATCH_SIZE) {
+    const ids = chunkIds
+      .slice(i, i + DELETE_BATCH_SIZE)
+      .map((id) => `"${String(id).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`);
+    await milvus.delete({
+      collection_name: COLLECTION_NAME,
+      filter: `chunk_id in [${ids.join(", ")}]`,
+    });
+  }
 }
 
 module.exports = {
