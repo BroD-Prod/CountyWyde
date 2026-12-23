@@ -1,36 +1,15 @@
 require("dotenv").config();
 const os = require("node:os");
-const crypto = require("node:crypto");
-const bcrypt = require("bcrypt");
 const db = require("../lib/db");
+const {
+    normalizeUsername,
+    isValidEmail,
+    findAccount,
+    createAdminOnlyAccount,
+    setAdminFlag,
+} = require("../lib/adminAccounts");
 const { logAdminAction } = require("../lib/adminAuth");
 const { notifyAdmins } = require("../lib/adminAlerts");
-
-const SALT_ROUNDS = 12; // same as accountControllers.js
-
-function temporaryPassword(length = 20) {
-    let output = "";
-    while (output.length < length) {
-        output += crypto.randomBytes(length).toString("base64").replace(/[^a-zA-Z0-9]/g, "");
-    }
-    return output.slice(0, length);
-}
-
-// Create an admin-only account: approved, no county, and a one-time
-// password that must be changed at first sign-in. This is how the first
-// admin gets in, since account requests can only be approved from /admin.
-async function createAdminAccount(username) {
-    const password = temporaryPassword();
-    const passwordHash = await bcrypt.hash(password, SALT_ROUNDS);
-    const account = await db
-        .prepare(
-            `INSERT INTO accounts (username, password_hash, county, state_id, approved, must_change_password, is_admin)
-             VALUES (?, ?, '', NULL, TRUE, TRUE, FALSE)
-             RETURNING id, username, is_admin`,
-        )
-        .get(username, passwordHash);
-    return { account, password };
-}
 
 const USAGE = `Usage:
   node src/scripts/setAdmin.js <email>            make an existing account an admin
@@ -42,7 +21,7 @@ async function main() {
     const args = process.argv.slice(2);
     const create = args.includes("--create");
     const [usernameArg, flagArg] = args.filter((arg) => arg !== "--create");
-    const username = String(usernameArg || "").trim().toLowerCase();
+    const username = normalizeUsername(usernameArg);
     const isAdmin = flagArg === undefined ? true : flagArg !== "false";
 
     if (!username || (create && !isAdmin)) {
@@ -50,19 +29,17 @@ async function main() {
         process.exitCode = 1;
         return;
     }
-    if (create && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(username)) {
+    if (create && !isValidEmail(username)) {
         console.error("The username must be an email address (sign-in codes are emailed to it).");
         process.exitCode = 1;
         return;
     }
 
-    let account = await db
-        .prepare("SELECT id, username, is_admin FROM accounts WHERE LOWER(username) = LOWER(?) LIMIT 1")
-        .get(username);
+    let account = await findAccount(username);
 
     let temporary = null;
     if (!account && create) {
-        ({ account, password: temporary } = await createAdminAccount(username));
+        ({ account, password: temporary } = await createAdminOnlyAccount(username));
         await logAdminAction(
             { id: null, username: `cli:${os.userInfo().username}`, via: "cli" },
             null,
@@ -79,14 +56,7 @@ async function main() {
         return;
     }
 
-    await db
-        .prepare("UPDATE accounts SET is_admin = ? WHERE id = ?")
-        .run(isAdmin, account.id);
-    if (!isAdmin) {
-        // Removing admin rights also ends their sessions, so an open admin
-        // tab can't keep working until it happens to expire.
-        await db.prepare("DELETE FROM sessions WHERE user_id = ?").run(account.id);
-    }
+    await setAdminFlag(account.id, isAdmin);
     await logAdminAction(
         { id: null, username: `cli:${os.userInfo().username}`, via: "cli" },
         null,

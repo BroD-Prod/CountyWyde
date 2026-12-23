@@ -693,3 +693,129 @@ test("unexpected errors don't reach the client", async () => {
   helper.sendRequestError(res, new Error("Payload too large"));
   assert.deepEqual([res.statusCode, res.body.error], [413, "Payload too large"]);
 });
+
+// --- Managing admins from the admin page -------------------------------------
+
+const adminManagement = require("../src/controllers/adminManagementControllers");
+
+// A fresh authenticator-app session for an admin (what the admin page has).
+async function appSession(admin) {
+  const token = crypto.randomBytes(16).toString("hex");
+  await db
+    .prepare("INSERT INTO sessions (user_id, token, expires_at, created_at, mfa_method) VALUES (?, ?, ?, ?, 'totp')")
+    .run(admin.id, crypto.createHash("sha256").update(token).digest("hex"), Date.now() + 3600000, Date.now());
+  return { cookie: `session_token=${token}`, ...FRONTEND };
+}
+
+async function createCountyUser() {
+  const state = await db.prepare("SELECT id FROM states WHERE abbreviation = 'OH'").get();
+  const username = `hard-${RUN}-user-${crypto.randomBytes(3).toString("hex")}@example.com`;
+  return db
+    .prepare(
+      `INSERT INTO accounts (username, password_hash, county, state_id, approved, is_admin, must_change_password)
+       VALUES (?, ?, ?, ?, TRUE, FALSE, FALSE) RETURNING id, username`,
+    )
+    .get(username, await bcrypt.hash(PASSWORD, 4), COUNTY, state.id);
+}
+
+test("admins can grant, create and remove admins from the admin page", async () => {
+  const admin = await createAdmin({ withApp: true });
+  const headers = await appSession(admin);
+  const user = await createCountyUser();
+
+  // The password is checked again, and the request must come from the site.
+  let res = await call(adminManagement.grantAdmin, {
+    method: "POST", headers, body: { username: user.username, password: "wrong" },
+  });
+  assert.equal(res.statusCode, 403);
+  assert.equal(res.body.code, "bad_password");
+  res = await call(adminManagement.grantAdmin, {
+    method: "POST", headers: { cookie: headers.cookie }, body: { username: user.username, password: PASSWORD },
+  });
+  assert.equal(res.body.code, "bad_origin");
+
+  // Existing account: becomes an admin, keeps its county.
+  sentAlerts.length = 0;
+  res = await call(adminManagement.grantAdmin, {
+    method: "POST", headers, body: { username: user.username.toUpperCase(), password: PASSWORD },
+  });
+  assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+  assert.equal(res.body.temporaryPassword, undefined);
+  let row = await db.prepare("SELECT is_admin, county FROM accounts WHERE id = ?").get(user.id);
+  assert.deepEqual([row.is_admin, row.county], [true, COUNTY]);
+  assert.match(sentAlerts.at(-1).subject, /New admin/);
+  res = await call(adminManagement.grantAdmin, {
+    method: "POST", headers, body: { username: user.username, password: PASSWORD },
+  });
+  assert.equal(res.statusCode, 409, "already an admin");
+
+  // No account: asks first, then creates an admin-only one.
+  const newEmail = `hard-${RUN}-new@example.com`;
+  res = await call(adminManagement.grantAdmin, {
+    method: "POST", headers, body: { username: newEmail, password: PASSWORD },
+  });
+  assert.equal(res.statusCode, 404);
+  assert.equal(res.body.code, "account_not_found");
+  assert.equal(await db.prepare("SELECT id FROM accounts WHERE username = ?").get(newEmail), null);
+  res = await call(adminManagement.grantAdmin, {
+    method: "POST", headers, body: { username: newEmail, password: PASSWORD, create: true },
+  });
+  assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+  assert.equal(res.body.temporaryPassword.length, 20);
+  row = await db
+    .prepare("SELECT id, is_admin, approved, must_change_password, county, state_id, password_hash FROM accounts WHERE username = ?")
+    .get(newEmail);
+  assert.deepEqual(
+    [row.is_admin, row.approved, row.must_change_password, row.county, row.state_id],
+    [true, true, true, "", null],
+  );
+  assert.ok(await bcrypt.compare(res.body.temporaryPassword, row.password_hash));
+  assert.ok(!JSON.stringify(sentAlerts).includes(res.body.temporaryPassword), "password never emailed");
+
+  // The list shows them, marks who's still on a one-time password, and you.
+  res = await call(adminManagement.listAdmins, { headers });
+  const listed = Object.fromEntries(res.body.admins.map((a) => [a.username, a]));
+  assert.equal(listed[admin.username].isYou, true);
+  assert.equal(listed[admin.username].authenticatorSetUp, true);
+  assert.equal(listed[newEmail].pendingFirstSignIn, true);
+  assert.equal(listed[user.username].county, COUNTY);
+
+  // Removal: not yourself; signs the removed admin out and tells them.
+  res = await call(adminManagement.revokeAdmin, {
+    method: "DELETE", headers, body: { id: admin.id, password: PASSWORD },
+  });
+  assert.equal(res.statusCode, 400);
+  const userSession = await appSession(user);
+  sentAlerts.length = 0;
+  res = await call(adminManagement.revokeAdmin, {
+    method: "DELETE", headers, body: { id: user.id, password: PASSWORD },
+  });
+  assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+  row = await db.prepare("SELECT is_admin FROM accounts WHERE id = ?").get(user.id);
+  assert.equal(row.is_admin, false);
+  res = await call(adminManagement.listAdmins, { headers: userSession });
+  assert.equal(res.statusCode, 401, "their session was ended");
+  assert.ok(sentAlerts.at(-1).toEmails.includes(user.username));
+  res = await call(adminManagement.revokeAdmin, {
+    method: "DELETE", headers, body: { id: user.id, password: PASSWORD },
+  });
+  assert.equal(res.statusCode, 404, "no longer an admin");
+
+  // Non-admins can't use any of it.
+  res = await call(adminManagement.listAdmins, { headers: await appSession(user) });
+  assert.equal(res.body.code, "not_admin");
+});
+
+test("wrong passwords for admin changes are limited", async () => {
+  const admin = await createAdmin({ withApp: true });
+  const headers = await appSession(admin);
+  const body = { username: `hard-${RUN}-x@example.com`, password: "nope" };
+  for (let i = 0; i < 5; i += 1) {
+    const res = await call(adminManagement.grantAdmin, { method: "POST", headers, body });
+    assert.equal(res.statusCode, 403);
+  }
+  const res = await call(adminManagement.grantAdmin, {
+    method: "POST", headers, body: { ...body, password: PASSWORD },
+  });
+  assert.equal(res.statusCode, 429, "even the right password waits");
+});
