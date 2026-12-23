@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useAlert } from "../components/AlertProvider";
 import Link from "next/link";
 import AdminMoveCounty, { type AdminFetch } from "../components/AdminMoveCounty";
+import AdminManageAdmins from "../components/AdminManageAdmins";
 import AdminTotpSetup from "../components/AdminTotpSetup";
 
 type PendingAccount = {
@@ -110,6 +111,7 @@ const ACTION_LABELS: Record<string, string> = {
   "security.clear_all": "Cleared all security state",
   "embed_origin.create": "Added embed site",
   "embed_origin.revoke": "Revoked embed site",
+  "admin.create_account": "Created admin account",
   "admin.grant": "Granted admin",
   "admin.revoke": "Removed admin",
   "admin.totp_enroll": "Set up authenticator app",
@@ -547,6 +549,8 @@ export default function AdminPage() {
           adminFetch={adminFetch}
           onChange={() => void loadAuditLog()}
         />
+
+        <AdminManageAdmins adminFetch={adminFetch} onChange={() => void loadAuditLog()} />
 
         <section className="rounded-4xl border border-white/10 bg-white/92 p-6 text-slate-900 shadow-2xl shadow-black/30 backdrop-blur-xl sm:p-8">
           <div className="mb-4 flex flex-wrap items-center justify-between gap-3">

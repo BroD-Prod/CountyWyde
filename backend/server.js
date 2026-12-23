@@ -73,6 +73,7 @@ const {
 } = require("./src/controllers/publicApiControllers");
 
 const { setupTotp, confirmTotp } = require("./src/controllers/adminTotpControllers");
+const { listAdmins, grantAdmin, revokeAdmin } = require("./src/controllers/adminManagementControllers");
 
 const { startDocumentMonitor } = require("./src/lib/sourceCrawler");
 const searchCache = require("./src/lib/searchCache");
@@ -417,6 +418,21 @@ const server = createServer(async (req, res) => {
 
     if (path === "/admin/accounts/county" && req.method === "PATCH") {
       await adminUpdateAccountCounty(req, res);
+      return;
+    }
+
+    if (path === "/admin/admins" && req.method === "GET") {
+      await listAdmins(req, res);
+      return;
+    }
+
+    if (path === "/admin/admins" && req.method === "POST") {
+      await grantAdmin(req, res);
+      return;
+    }
+
+    if (path === "/admin/admins" && req.method === "DELETE") {
+      await revokeAdmin(req, res);
       return;
     }
 
