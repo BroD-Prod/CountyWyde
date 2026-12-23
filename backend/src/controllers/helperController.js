@@ -82,7 +82,10 @@ async function getAuthenticatedUser(req, options = {}) {
                  st.name AS state_name, st.abbreviation AS state_abbreviation
              FROM sessions s
              JOIN accounts a ON a.id = s.user_id
-             JOIN states st ON st.id = a.state_id
+             -- LEFT: admin-only accounts (admin:set --create) have no state;
+             -- an inner join made them look signed out. Callers that need a
+             -- county/state check for it themselves.
+             LEFT JOIN states st ON st.id = a.state_id
              WHERE s.token = ? AND s.expires_at > ?`,
         )
         .get(tokenHash, now)) || null

@@ -453,6 +453,12 @@ async function uploadVideoFile(req, res) {
     return;
   }
 
+  // Admin-only accounts have no county; uploads must belong to one.
+  if (!normalizeCounty(user.county) || !String(user.state_abbreviation || user.state_name || "").trim()) {
+    sendJson(res, 400, { error: "No county/state found on your account" });
+    return;
+  }
+
   const id = createId();
   const contentType = String(req.headers["content-type"] || "")
     .split(";")[0]
