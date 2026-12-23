@@ -16,7 +16,9 @@ const { EventEmitter } = require("node:events");
 
 process.env.GEMINI_API_KEY = "test";
 process.env.MILVUS_ADDRESS = "";
-process.env.ADMIN_KEY = "test-admin-key";
+const TEST_ADMIN_KEY = "test-admin-key-0123456789abcdef0123456789";
+process.env.ADMIN_KEY = TEST_ADMIN_KEY;
+process.env.ADMIN_KEY_ENABLED = "true";
 
 const emailPath = path.join(__dirname, "../src/lib/email.js");
 require.cache[emailPath] = {
@@ -127,7 +129,7 @@ test("forgot-password finds approved accounts (boolean approved column)", async 
 });
 
 test("admin can list, approve and reject pending accounts", async () => {
-  const admin = { "x-admin-key": "test-admin-key" };
+  const admin = { "x-admin-key": TEST_ADMIN_KEY };
   const toApprove = await createUser(COUNTY, "OH", { approved: false });
   const toReject = await createUser(COUNTY, "OH", { approved: false });
 
@@ -202,7 +204,7 @@ test("admins reassign counties, which revokes the account's API keys", async () 
   assert.equal(notAdmin.statusCode, 403);
 
   const moved = await call(accounts.adminUpdateAccountCounty, {
-    headers: { "x-admin-key": "test-admin-key" },
+    headers: { "x-admin-key": TEST_ADMIN_KEY },
     body: { id: user.id, county: OTHER_COUNTY, state: "OH" },
   });
   assert.equal(moved.statusCode, 200, JSON.stringify(moved.body));
@@ -235,7 +237,7 @@ test("admin account search finds by email or county and is admin-only", async ()
         req.url = `/admin/accounts?q=${encodeURIComponent(q)}`;
         return accounts.adminSearchAccounts(req, res);
       },
-      { headers: { "x-admin-key": "test-admin-key" } },
+      { headers: { "x-admin-key": TEST_ADMIN_KEY } },
     );
 
   const byEmail = await searchFor(user.username);

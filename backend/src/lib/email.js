@@ -95,7 +95,50 @@ async function sendPasswordResetEmail({ toEmail, resetUrl, ttlMinutes = 30 }) {
     await sesClient.send(new SendEmailCommand(params));
 }
 
+// Security notice to the CountyWyde admins (new admin, admin sign-in from a
+// new place, authenticator changes). Plain text only; never include secrets.
+async function sendAdminAlertEmail({ toEmails, subject, lines }) {
+    const fromEmail = String(process.env.SES_FROM_EMAIL || "").trim();
+    if (!fromEmail) {
+        throw new Error("SES_FROM_EMAIL is not configured");
+    }
+    if (!Array.isArray(toEmails) || toEmails.length === 0) {
+        return;
+    }
+
+    const params = {
+        FromEmailAddress: fromEmail,
+        Destination: {
+            // Bcc so admins don't see each other's addresses.
+            BccAddresses: toEmails,
+        },
+        Content: {
+            Simple: {
+                Subject: { Data: `[CountyWyde admin] ${subject}`, Charset: "UTF-8" },
+                Body: {
+                    Text: {
+                        Data: [
+                            ...lines,
+                            "",
+                            "If this wasn't expected, check the activity log on the admin page and contact the other admins.",
+                        ].join("\n"),
+                        Charset: "UTF-8",
+                    },
+                },
+            },
+        },
+    };
+
+    const replyTo = String(process.env.SES_REPLY_TO_EMAIL || "").trim();
+    if (replyTo) {
+        params.ReplyToAddresses = [replyTo];
+    }
+
+    await sesClient.send(new SendEmailCommand(params));
+}
+
 module.exports = {
     sendTwoFactorEmail,
     sendPasswordResetEmail,
+    sendAdminAlertEmail,
 };

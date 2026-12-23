@@ -16,6 +16,14 @@ type AccountResult = {
   stateAbbreviation: string | null;
 };
 
+// Admin API caller supplied by the admin page: sends the session cookie and
+// returns null when the request was blocked for auth (the page then shows its
+// sign-in / not-authorized screen).
+export type AdminFetch = (
+  path: string,
+  init?: RequestInit,
+) => Promise<{ ok: boolean; status: number; data: Record<string, unknown> } | null>;
+
 type StateOption = { id: number; name: string; abbreviation: string };
 
 const inputClass =
@@ -23,12 +31,12 @@ const inputClass =
 
 export default function AdminMoveCounty({
   apiBase,
-  adminKey,
-  onKeyError,
+  adminFetch,
+  onChange,
 }: {
   apiBase: string;
-  adminKey: string;
-  onKeyError: () => void;
+  adminFetch: AdminFetch;
+  onChange?: () => void;
 }) {
   const { showAlert } = useAlert();
   const [query, setQuery] = useState("");
@@ -51,35 +59,24 @@ export default function AdminMoveCounty({
 
   async function search(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    const key = adminKey.trim();
-    if (!key) {
-      showAlert("Please enter your admin key first.", "error");
-      return;
-    }
     if (query.trim().length < 2) {
       showAlert("Enter at least 2 characters of an email or county.", "error");
       return;
     }
     setSearching(true);
     try {
-      const res = await fetch(
-        `${apiBase}/admin/accounts?q=${encodeURIComponent(query.trim())}`,
-        { headers: { "X-Admin-Key": key } },
+      const result = await adminFetch(
+        `/admin/accounts?q=${encodeURIComponent(query.trim())}`,
       );
-      const data = await res.json().catch(() => ({}));
-      if (res.status === 403) {
-        onKeyError();
-        showAlert("Access denied. Wrong admin key.", "error");
+      if (!result) return;
+      if (!result.ok) {
+        showAlert(String(result.data.error || "Search failed."), "error");
         return;
       }
-      if (!res.ok) {
-        showAlert(data.error || "Search failed.", "error");
-        return;
-      }
-      setResults(data.accounts || []);
+      setResults(
+        Array.isArray(result.data.accounts) ? (result.data.accounts as AccountResult[]) : [],
+      );
       setEditingId(null);
-    } catch {
-      showAlert("Search failed.", "error");
     } finally {
       setSearching(false);
     }
@@ -95,18 +92,18 @@ export default function AdminMoveCounty({
   async function move(account: AccountResult) {
     setSaving(true);
     try {
-      const res = await fetch(`${apiBase}/admin/accounts/county`, {
+      const result = await adminFetch("/admin/accounts/county", {
         method: "PATCH",
-        headers: { "Content-Type": "application/json", "X-Admin-Key": adminKey.trim() },
         body: JSON.stringify({ id: account.id, county: newCounty.trim(), state: newState }),
       });
-      const data = await res.json().catch(() => ({}));
-      if (res.status === 403) {
-        onKeyError();
-        showAlert("Access denied. Wrong admin key.", "error");
-        return;
-      }
-      if (!res.ok) {
+      if (!result) return;
+      const data = result.data as {
+        error?: string;
+        message?: string;
+        county?: string;
+        state?: { name?: string; abbreviation?: string };
+      };
+      if (!result.ok) {
         showAlert(data.error || "Could not move account.", "error");
         return;
       }
@@ -115,7 +112,7 @@ export default function AdminMoveCounty({
           row.id === account.id
             ? {
               ...row,
-              county: data.county,
+              county: data.county ?? row.county,
               stateName: data.state?.name ?? row.stateName,
               stateAbbreviation: data.state?.abbreviation ?? row.stateAbbreviation,
             }
@@ -125,8 +122,7 @@ export default function AdminMoveCounty({
       setEditingId(null);
       setConfirming(false);
       showAlert(data.message || "Account moved.", "success");
-    } catch {
-      showAlert("Could not move account.", "error");
+      onChange?.();
     } finally {
       setSaving(false);
     }

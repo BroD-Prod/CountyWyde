@@ -65,7 +65,7 @@ export default function Login() {
       }
 
       if (data.requiresTwoFactor) {
-        router.replace("/verify");
+        router.replace(data.twoFactorMethod === "totp" ? "/verify?method=totp" : "/verify");
         router.refresh();
         return;
       }

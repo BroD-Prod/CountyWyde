@@ -4,6 +4,10 @@ const db = require("../lib/db");
 const security = require("../lib/security");
 const { sendTwoFactorEmail, sendPasswordResetEmail } = require("../lib/email");
 const helperController = require("./helperController");
+const { requireAdmin, logAdminAction } = require("../lib/adminAuth");
+const { getClientIp: resolveClientIp } = require("../lib/clientIp");
+const totp = require("../lib/totp");
+const { recordAdminSignIn } = require("../lib/adminAlerts");
 const {
   normalizeCounty,
   isCountyFormatValid,
@@ -32,24 +36,8 @@ const FORGOT_PASSWORD_RATE_LIMIT = 10;
 const RESET_PASSWORD_RATE_LIMIT = 10;
 const rateWindow = new Map();
 
-async function isAdminRequest(req) {
-  const providedKey = String(req.headers["x-admin-key"] || "");
-  const keyMatches =
-    Boolean(ADMIN_KEY) &&
-    providedKey.length === ADMIN_KEY.length &&
-    crypto.timingSafeEqual(Buffer.from(providedKey), Buffer.from(ADMIN_KEY));
-
-  if (keyMatches) {
-    return true;
-  }
-
-  // Fall back to a signed-in account flagged as admin (see setAdmin.js script).
-  const sessionUser = await helperController.getAuthenticatedUser(req);
-  return Boolean(sessionUser?.is_admin);
-}
-
 function getClientIp(req) {
-  return req.socket?.remoteAddress || "unknown";
+  return resolveClientIp(req);
 }
 
 function checkRateLimit(req, bucket, limit, res) {
@@ -72,6 +60,18 @@ function checkRateLimit(req, bucket, limit, res) {
     return true;
   }
 
+  return false;
+}
+
+// Compared against when a sign-in names an account that doesn't exist, so the
+// response takes as long as a wrong password would and doesn't reveal which
+// emails have accounts. Made once, on first use.
+let dummyPasswordHash = null;
+async function compareWithDummyHash(password) {
+  if (!dummyPasswordHash) {
+    dummyPasswordHash = await bcrypt.hash(crypto.randomBytes(16).toString("hex"), SALT_ROUNDS);
+  }
+  await bcrypt.compare(password, dummyPasswordHash);
   return false;
 }
 
@@ -303,9 +303,7 @@ async function requestAccountAccess(req, res) {
       }),
     );
   } catch (error) {
-    res.statusCode = error.message === "Payload too large" ? 413 : 400;
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: error.message || "Invalid JSON body" }));
+    helperController.sendRequestError(res, error);
   }
 }
 
@@ -391,9 +389,7 @@ async function deleteAccount(req, res) {
       JSON.stringify({ message: `Account deleted for ${existing.username}` }),
     );
   } catch (error) {
-    res.statusCode = error.message === "Payload too large" ? 413 : 400;
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: error.message || "Invalid JSON body" }));
+    helperController.sendRequestError(res, error);
   }
 }
 
@@ -428,6 +424,7 @@ async function login(req, res) {
       )
       .get(normalizedUsername, normalizedUsername);
     if (!account) {
+      await compareWithDummyHash(normalizedPassword);
       res.statusCode = 401;
       res.setHeader("Content-Type", "application/json");
       res.end(JSON.stringify({ error: "Invalid credentials" }));
@@ -454,7 +451,10 @@ async function login(req, res) {
 
     const twoFactorToken = crypto.randomBytes(48).toString("hex");
     const challengeTokenHash = helperController.hashToken(twoFactorToken);
-    const code = generateOtpCode();
+    // Accounts with an authenticator app use it instead of an emailed code,
+    // so someone who gets into the mailbox can't complete the sign-in.
+    const method = account.totp_enabled_at ? "totp" : "email";
+    const code = method === "email" ? generateOtpCode() : null;
     const now = Date.now();
     const expiresAt = now + TWO_FACTOR_TTL_MS;
 
@@ -465,34 +465,66 @@ async function login(req, res) {
     await db.prepare(
       `INSERT INTO account_2fa_challenges (
         user_id, challenge_token_hash, otp_hash, expires_at, attempt_count,
-        max_attempts, last_sent_at, created_at, consumed_at
-      ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, NULL)`,
+        max_attempts, last_sent_at, created_at, consumed_at, method
+      ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, NULL, ?)`,
     ).run(
       account.id,
       challengeTokenHash,
-      helperController.hashToken(code),
+      // The app's code is checked against the stored secret, so an app
+      // challenge has no code hash.
+      code ? helperController.hashToken(code) : "",
       expiresAt,
       TWO_FACTOR_MAX_ATTEMPTS,
       now,
       now,
+      method,
     );
 
-    await sendTwoFactorCode({ recipient: account.username, code });
+    if (code) {
+      await sendTwoFactorCode({ recipient: account.username, code });
+    }
 
     res.setHeader("Set-Cookie", buildTwoFactorCookie(twoFactorToken));
     res.statusCode = 200;
     res.setHeader("Content-Type", "application/json");
     res.end(
       JSON.stringify({
-        message: "Verification code sent. Complete 2FA to sign in.",
+        message:
+          method === "totp"
+            ? "Enter the code from your authenticator app to sign in."
+            : "Verification code sent. Complete 2FA to sign in.",
         requiresTwoFactor: true,
+        twoFactorMethod: method,
       }),
     );
   } catch (error) {
-    res.statusCode = error.message === "Payload too large" ? 413 : 400;
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: error.message || "Invalid JSON body" }));
+    helperController.sendRequestError(res, error);
   }
+}
+
+// Check an authenticator-app code for a sign-in challenge. The time step is
+// recorded with a conditional UPDATE, so a code (or an older one) can only
+// ever be used once, even by two requests racing each other.
+async function acceptTotpCode(challenge, candidateCode) {
+  if (!challenge.totp_secret_enc) return false;
+  let secret;
+  try {
+    secret = totp.decryptSecret(challenge.totp_secret_enc, challenge.user_id);
+  } catch (error) {
+    console.error("[2fa] could not decrypt authenticator secret:", error.message);
+    return false;
+  }
+  const step = totp.verifyCode(secret, candidateCode, {
+    lastUsedStep: challenge.totp_last_step,
+  });
+  if (step === null) return false;
+  const claimed = await db
+    .prepare(
+      `UPDATE accounts SET totp_last_step = ?
+        WHERE id = ? AND (totp_last_step IS NULL OR totp_last_step < ?)`,
+    )
+    .run(step, challenge.user_id, step);
+  return Number(claimed?.changes) === 1;
 }
 
 async function verifyTwoFactor(req, res) {
@@ -524,7 +556,8 @@ async function verifyTwoFactor(req, res) {
     const challengeTokenHash = helperController.hashToken(twoFactorToken);
     const challenge = await db
       .prepare(
-        `SELECT c.*, a.username, a.must_change_password
+        `SELECT c.*, a.username, a.must_change_password, a.is_admin,
+                a.totp_secret_enc, a.totp_last_step
          FROM account_2fa_challenges c
          JOIN accounts a ON a.id = c.user_id
          WHERE c.challenge_token_hash = ?
@@ -554,8 +587,15 @@ async function verifyTwoFactor(req, res) {
       return;
     }
 
-    const codeHash = helperController.hashToken(candidateCode);
-    if (codeHash !== challenge.otp_hash) {
+    let codeAccepted = false;
+    if (challenge.method === "totp") {
+      codeAccepted = await acceptTotpCode(challenge, candidateCode);
+    } else {
+      codeAccepted =
+        Boolean(challenge.otp_hash) &&
+        helperController.hashToken(candidateCode) === challenge.otp_hash;
+    }
+    if (!codeAccepted) {
       const nextAttempts = challenge.attempt_count + 1;
       await db.prepare(
         "UPDATE account_2fa_challenges SET attempt_count = ? WHERE id = ?",
@@ -587,8 +627,17 @@ async function verifyTwoFactor(req, res) {
     const sessionExpiresAt = now + SESSION_MAX_AGE_MS;
 
     await db.prepare(
-      "INSERT INTO sessions (user_id, token, expires_at, created_at) VALUES (?, ?, ?, ?)",
-    ).run(challenge.user_id, tokenHash, sessionExpiresAt, now);
+      "INSERT INTO sessions (user_id, token, expires_at, created_at, mfa_method) VALUES (?, ?, ?, ?, ?)",
+    ).run(challenge.user_id, tokenHash, sessionExpiresAt, now, challenge.method || "email");
+
+    if (challenge.is_admin) {
+      void recordAdminSignIn({
+        accountId: challenge.user_id,
+        username: challenge.username,
+        ip: getClientIp(req),
+        userAgent: req.headers["user-agent"],
+      });
+    }
 
     res.setHeader("Set-Cookie", [
       buildSessionCookie(sessionToken),
@@ -603,9 +652,7 @@ async function verifyTwoFactor(req, res) {
       }),
     );
   } catch (error) {
-    res.statusCode = error.message === "Payload too large" ? 413 : 400;
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: error.message || "Invalid JSON body" }));
+    helperController.sendRequestError(res, error);
   }
 }
 
@@ -684,7 +731,7 @@ async function changePassword(req, res) {
 
     const hashedPassword = await bcrypt.hash(next, SALT_ROUNDS);
     await db.prepare(
-      "UPDATE accounts SET password_hash = ?, must_change_password = 0 WHERE id = ?",
+      "UPDATE accounts SET password_hash = ?, must_change_password = FALSE WHERE id = ?",
     ).run(hashedPassword, authUser.id);
 
     await db.prepare("UPDATE sessions SET expires_at = ? WHERE user_id = ?").run(
@@ -696,9 +743,7 @@ async function changePassword(req, res) {
     res.setHeader("Content-Type", "application/json");
     res.end(JSON.stringify({ message: "Password updated successfully" }));
   } catch (error) {
-    res.statusCode = error.message === "Payload too large" ? 413 : 400;
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: error.message || "Invalid JSON body" }));
+    helperController.sendRequestError(res, error);
   }
 }
 
@@ -794,9 +839,7 @@ async function requestPasswordReset(req, res) {
     res.setHeader("Content-Type", "application/json");
     res.end(JSON.stringify(responseBody));
   } catch (error) {
-    res.statusCode = error.message === "Payload too large" ? 413 : 400;
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: error.message || "Invalid JSON body" }));
+    helperController.sendRequestError(res, error);
   }
 }
 
@@ -870,7 +913,7 @@ async function resetPasswordWithToken(req, res) {
 
     const hashedPassword = await bcrypt.hash(nextPassword, SALT_ROUNDS);
     await db.prepare(
-      "UPDATE accounts SET password_hash = ?, must_change_password = 0 WHERE id = ?",
+      "UPDATE accounts SET password_hash = ?, must_change_password = FALSE WHERE id = ?",
     ).run(hashedPassword, resetRecord.user_id);
 
     await db.prepare(
@@ -885,9 +928,7 @@ async function resetPasswordWithToken(req, res) {
     res.setHeader("Content-Type", "application/json");
     res.end(JSON.stringify({ message: "Password reset successful" }));
   } catch (error) {
-    res.statusCode = error.message === "Payload too large" ? 413 : 400;
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: error.message || "Invalid JSON body" }));
+    helperController.sendRequestError(res, error);
   }
 }
 
@@ -937,6 +978,17 @@ async function resendTwoFactor(req, res) {
       return;
     }
 
+    if (challenge.method === "totp") {
+      res.statusCode = 400;
+      res.setHeader("Content-Type", "application/json");
+      res.end(
+        JSON.stringify({
+          error: "This sign-in uses your authenticator app, so there is no code to resend.",
+        }),
+      );
+      return;
+    }
+
     const elapsedMs = now - Number(challenge.last_sent_at || 0);
     if (elapsedMs < TWO_FACTOR_RESEND_COOLDOWN_MS) {
       const retryAfterSeconds = Math.ceil(
@@ -967,13 +1019,7 @@ async function resendTwoFactor(req, res) {
     res.setHeader("Content-Type", "application/json");
     res.end(JSON.stringify({ message: "A new verification code was sent" }));
   } catch (error) {
-    res.statusCode = 500;
-    res.setHeader("Content-Type", "application/json");
-    res.end(
-      JSON.stringify({
-        error: error.message || "Unable to resend verification code",
-      }),
-    );
+    helperController.sendRequestError(res, error, "Unable to resend verification code");
   }
 }
 
@@ -1166,20 +1212,14 @@ async function updateAccount(req, res) {
       }),
     );
   } catch (error) {
-    res.statusCode = error.message === "Payload too large" ? 413 : 400;
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: error.message || "Invalid JSON body" }));
+    helperController.sendRequestError(res, error);
   }
 }
 
 // GET /admin/accounts?q=  — find accounts by email or county (admin only).
 async function adminSearchAccounts(req, res) {
-  if (!(await isAdminRequest(req))) {
-    res.statusCode = 403;
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: "Forbidden" }));
-    return;
-  }
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
 
   try {
     const query = String(
@@ -1231,12 +1271,8 @@ async function adminSearchAccounts(req, res) {
 
 // PATCH /admin/accounts/county  { id, county, state }
 async function adminUpdateAccountCounty(req, res) {
-  if (!(await isAdminRequest(req))) {
-    res.statusCode = 403;
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: "Forbidden" }));
-    return;
-  }
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
 
   try {
     const { id, county, state } = await helperController.parseJsonBody(
@@ -1275,6 +1311,11 @@ async function adminUpdateAccountCounty(req, res) {
     }
 
     await reassignAccountCounty(account.id, selectedCounty, resolvedState.id);
+    await logAdminAction(admin, req, "account.move_county", account.username, {
+      accountId: account.id,
+      county: selectedCounty,
+      state: resolvedState.abbreviation,
+    });
 
     res.statusCode = 200;
     res.setHeader("Content-Type", "application/json");
@@ -1286,21 +1327,14 @@ async function adminUpdateAccountCounty(req, res) {
       }),
     );
   } catch (error) {
-    res.statusCode = error.message === "Payload too large" ? 413 : 400;
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: error.message || "Invalid JSON body" }));
+    helperController.sendRequestError(res, error);
   }
 }
 
-const ADMIN_KEY = String(process.env.ADMIN_KEY || "").trim();
 
 async function getPendingAccounts(req, res) {
-  if (!(await isAdminRequest(req))) {
-    res.statusCode = 403;
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: "Forbidden" }));
-    return;
-  }
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
   try {
     const rows = await db
       .prepare(
@@ -1322,12 +1356,8 @@ async function getPendingAccounts(req, res) {
 }
 
 async function getPendingAccountRequests(req, res) {
-  if (!(await isAdminRequest(req))) {
-    res.statusCode = 403;
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: "Forbidden" }));
-    return;
-  }
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
 
   try {
     const rows = await db
@@ -1352,12 +1382,8 @@ async function getPendingAccountRequests(req, res) {
 }
 
 async function approveAccountRequest(req, res) {
-  if (!(await isAdminRequest(req))) {
-    res.statusCode = 403;
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: "Forbidden" }));
-    return;
-  }
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
 
   void (async () => {
     try {
@@ -1415,7 +1441,7 @@ async function approveAccountRequest(req, res) {
       const account = await db
         .prepare(
           `INSERT INTO accounts (username, password_hash, county, state_id, approved, must_change_password)
-           VALUES (?, ?, ?, ?, 1, 1)
+           VALUES (?, ?, ?, ?, TRUE, TRUE)
            RETURNING id`,
         )
         .get(
@@ -1435,6 +1461,10 @@ async function approveAccountRequest(req, res) {
         now,
         request.id,
       );
+      await logAdminAction(admin, req, "account_request.approve", normalizedUsername, {
+        requestId: request.id,
+        accountId: account.id,
+      });
 
       res.statusCode = 200;
       res.setHeader("Content-Type", "application/json");
@@ -1449,20 +1479,14 @@ async function approveAccountRequest(req, res) {
         }),
       );
     } catch (error) {
-      res.statusCode = error.message === "Payload too large" ? 413 : 400;
-      res.setHeader("Content-Type", "application/json");
-      res.end(JSON.stringify({ error: error.message || "Invalid JSON body" }));
+      helperController.sendRequestError(res, error);
     }
   })();
 }
 
 async function rejectAccountRequest(req, res) {
-  if (!(await isAdminRequest(req))) {
-    res.statusCode = 403;
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: "Forbidden" }));
-    return;
-  }
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
 
   void (async () => {
     try {
@@ -1494,25 +1518,20 @@ async function rejectAccountRequest(req, res) {
          SET status = 'denied', review_notes = ?, reviewed_at = ?
          WHERE id = ?`,
       ).run(String(reviewNotes || "").trim() || null, Date.now(), request.id);
+      await logAdminAction(admin, req, "account_request.deny", null, { requestId: request.id });
 
       res.statusCode = 200;
       res.setHeader("Content-Type", "application/json");
       res.end(JSON.stringify({ message: "Account request denied" }));
     } catch (error) {
-      res.statusCode = error.message === "Payload too large" ? 413 : 400;
-      res.setHeader("Content-Type", "application/json");
-      res.end(JSON.stringify({ error: error.message || "Invalid JSON body" }));
+      helperController.sendRequestError(res, error);
     }
   })();
 }
 
 async function approveAccount(req, res) {
-  if (!(await isAdminRequest(req))) {
-    res.statusCode = 403;
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: "Forbidden" }));
-    return;
-  }
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
   let body = "";
   req.on("data", (chunk) => {
     body += chunk.toString();
@@ -1536,6 +1555,7 @@ async function approveAccount(req, res) {
         return;
       }
       await db.prepare("UPDATE accounts SET approved = TRUE WHERE id = ?").run(id);
+      await logAdminAction(admin, req, "account.approve", account.username, { accountId: account.id });
       res.statusCode = 200;
       res.setHeader("Content-Type", "application/json");
       res.end(JSON.stringify({ message: `Approved ${account.username}` }));
@@ -1548,12 +1568,8 @@ async function approveAccount(req, res) {
 }
 
 async function rejectAccount(req, res) {
-  if (!(await isAdminRequest(req))) {
-    res.statusCode = 403;
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: "Forbidden" }));
-    return;
-  }
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
   let body = "";
   req.on("data", (chunk) => {
     body += chunk.toString();
@@ -1580,6 +1596,7 @@ async function rejectAccount(req, res) {
       }
       await db.prepare("DELETE FROM sessions WHERE user_id = ?").run(id);
       await db.prepare("DELETE FROM accounts WHERE id = ?").run(id);
+      await logAdminAction(admin, req, "account.reject", account.username, { accountId: account.id });
       res.statusCode = 200;
       res.setHeader("Content-Type", "application/json");
       res.end(
@@ -1594,12 +1611,8 @@ async function rejectAccount(req, res) {
 }
 
 async function getSecurityOverview(req, res) {
-  if (!(await isAdminRequest(req))) {
-    res.statusCode = 403;
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: "Forbidden" }));
-    return;
-  }
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
 
   try {
     const snapshot = await security.getSecuritySnapshot(200);
@@ -1614,12 +1627,8 @@ async function getSecurityOverview(req, res) {
 }
 
 async function clearSecurityState(req, res) {
-  if (!(await isAdminRequest(req))) {
-    res.statusCode = 403;
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: "Forbidden" }));
-    return;
-  }
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
 
   try {
     const body = await helperController.parseJsonBody(req, MAX_JSON_BYTES);
@@ -1628,6 +1637,7 @@ async function clearSecurityState(req, res) {
     const cleared = ip
       ? await security.clearSecurityForIp(ip)
       : await security.clearAllSecurityState();
+    await logAdminAction(admin, req, ip ? "security.clear_ip" : "security.clear_all", ip || null, null);
 
     res.statusCode = 200;
     res.setHeader("Content-Type", "application/json");
@@ -1635,13 +1645,66 @@ async function clearSecurityState(req, res) {
       JSON.stringify({ cleared, scope: ip ? "ip" : "all", ip: ip || null }),
     );
   } catch (error) {
-    res.statusCode = error.message === "Payload too large" ? 413 : 400;
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ error: error.message || "Invalid JSON body" }));
+    helperController.sendRequestError(res, error);
   }
 }
 
+// GET /admin/audit-log?limit=  — most recent admin actions, newest first.
+async function getAdminAuditLog(req, res) {
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
+
+  try {
+    const requested = Number(new URL(req.url, "http://localhost").searchParams.get("limit"));
+    const limit = Number.isInteger(requested) && requested > 0 ? Math.min(requested, 200) : 50;
+    const rows = await db
+      .prepare(
+        `SELECT id, admin_username, via, action, target, details, ip, created_at
+           FROM admin_audit_log
+          ORDER BY created_at DESC, id DESC
+          LIMIT ?`,
+      )
+      .all(limit);
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "application/json");
+    res.end(
+      JSON.stringify({
+        entries: rows.map((row) => ({
+          id: Number(row.id),
+          admin: row.admin_username,
+          via: row.via,
+          action: row.action,
+          target: row.target,
+          details: row.details ? JSON.parse(row.details) : null,
+          ip: row.ip,
+          createdAt: Number(row.created_at),
+        })),
+      }),
+    );
+  } catch {
+    res.statusCode = 500;
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ error: "Failed to load audit log" }));
+  }
+}
+
+// POST /account/logout  — end this browser's session.
+async function logout(req, res) {
+  const token = helperController.parseCookies(req.headers.cookie).session_token;
+  if (token) {
+    await db
+      .prepare("DELETE FROM sessions WHERE token = ?")
+      .run(helperController.hashToken(token));
+  }
+  res.setHeader("Set-Cookie", buildClearSessionCookie());
+  res.statusCode = 200;
+  res.setHeader("Content-Type", "application/json");
+  res.end(JSON.stringify({ message: "Signed out" }));
+}
+
 module.exports = {
+  logout,
+  getAdminAuditLog,
   login,
   verifyTwoFactor,
   resendTwoFactor,

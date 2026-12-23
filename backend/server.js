@@ -26,6 +26,8 @@ const {
   updateAccount,
   adminUpdateAccountCounty,
   adminSearchAccounts,
+  logout,
+  getAdminAuditLog,
   changePassword,
   requestPasswordReset,
   resetPasswordWithToken,
@@ -70,52 +72,22 @@ const {
   deleteDocument,
 } = require("./src/controllers/publicApiControllers");
 
+const { setupTotp, confirmTotp } = require("./src/controllers/adminTotpControllers");
+
 const { startDocumentMonitor } = require("./src/lib/sourceCrawler");
 const searchCache = require("./src/lib/searchCache");
 
 const hostname = process.env.HOSTNAME || "127.0.0.1";
 const port = Number(process.env.PORT || 1337);
-const configuredFrontendOrigin = String(
-  process.env.FRONTEND_ORIGIN || process.env.ALLOWED_ORIGIN || "",
-).trim();
-const allowedOrigins = new Set(
-  [
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
-    configuredFrontendOrigin,
-  ].filter(Boolean),
-);
+const { allowedOrigins, isAllowedOrigin } = require("./src/lib/origins");
 // --- AI Search Rate Limiter ---
 const searchRateWindow = new Map();
 const SEARCH_RATE_LIMIT = 5; // Max 5 searches
 const SEARCH_WINDOW_MS = 60 * 1000; // Per 60 seconds (1 minute)
 
-function getClientIp(req) {
-  // Take the LAST entry in X-Forwarded-For, not the first: on a standard
-  // single-hop reverse proxy/load balancer (Railway, etc.) that's the one
-  // *appended by our own trusted infra*, reflecting the real peer address.
-  // The leading entries are client-supplied and can be forged to rotate
-  // through fake IPs and dodge the rate limiter below.
-  const forwardedFor = req.headers["x-forwarded-for"];
-  if (forwardedFor) {
-    const hops = String(forwardedFor)
-      .split(",")
-      .map((hop) => hop.trim())
-      .filter(Boolean);
-    if (hops.length > 0) {
-      return hops[hops.length - 1];
-    }
-  }
-  return req.socket?.remoteAddress || "unknown";
-}
-
-function isAllowedOrigin(req) {
-  // /search is only ever called by a browser (the main site or an embedded
-  // widget), both of which always send an Origin header, so a request
-  // without one is rejected rather than let through.
-  const origin = String(req.headers.origin || "").trim();
-  return Boolean(origin) && allowedOrigins.has(origin);
-}
+// Which address a request came from: see src/lib/clientIp.js (TRUST_PROXY,
+// CLOUDFLARE_PROXY). Shared with the other rate limits and the audit log.
+const { getClientIp } = require("./src/lib/clientIp");
 
 function checkSearchRateLimit(req, res) {
   const now = Date.now();
@@ -163,7 +135,11 @@ const server = createServer(async (req, res) => {
   res.end = function patchedEnd(...args) {
     if (!res.__securityLogged) {
       res.__securityLogged = true;
-      void security.completeRequest(req, res, requestContext);
+      // Bookkeeping after the response: an error here must never become an
+      // unhandled rejection, which would stop the whole server.
+      security.completeRequest(req, res, requestContext).catch((error) => {
+        console.error("[security] request bookkeeping failed:", error?.message);
+      });
     }
     return originalEnd.apply(this, args);
   };
@@ -205,7 +181,17 @@ const server = createServer(async (req, res) => {
     return;
   }
 
-  const blockInfo = await security.isBlocked(req);
+  // These checks run outside the route try/catch below, so a database error
+  // in them would otherwise be an unhandled rejection (server exit). If the
+  // checks themselves fail, serve the request rather than go down.
+  let blockInfo = null;
+  let rateLimit = { allowed: true };
+  try {
+    blockInfo = await security.isBlocked(req);
+    if (!blockInfo) rateLimit = await security.checkRateLimit(req);
+  } catch (error) {
+    console.error("[security] block/rate-limit check failed:", error?.message);
+  }
   if (blockInfo) {
     res.statusCode = 403;
     res.setHeader(
@@ -218,7 +204,6 @@ const server = createServer(async (req, res) => {
     return;
   }
 
-  const rateLimit = await security.checkRateLimit(req);
   if (!rateLimit.allowed) {
     res.statusCode = rateLimit.statusCode || 429;
     if (rateLimit.retryAfterSeconds) {
@@ -237,6 +222,9 @@ const server = createServer(async (req, res) => {
     }
 
     if (path === "/search" && req.method === "POST") {
+      // /search is only ever called by a browser (the main site or an
+      // embedded widget), both of which always send an Origin header, so a
+      // request without one is rejected rather than let through.
       if (!isAllowedOrigin(req)) {
         res.statusCode = 403;
         res.end(JSON.stringify({ error: "Origin not allowed" }));
@@ -329,6 +317,26 @@ const server = createServer(async (req, res) => {
 
     if (path === "/account/2fa/resend" && req.method === "POST") {
       await resendTwoFactor(req, res);
+      return;
+    }
+
+    if (path === "/account/logout" && req.method === "POST") {
+      await logout(req, res);
+      return;
+    }
+
+    if (path === "/admin/totp/setup" && req.method === "POST") {
+      await setupTotp(req, res);
+      return;
+    }
+
+    if (path === "/admin/totp/confirm" && req.method === "POST") {
+      await confirmTotp(req, res);
+      return;
+    }
+
+    if (path === "/admin/audit-log" && req.method === "GET") {
+      await getAdminAuditLog(req, res);
       return;
     }
 

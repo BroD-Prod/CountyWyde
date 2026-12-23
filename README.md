@@ -39,6 +39,53 @@ For local development: `docker run -d --name countywyde-redis -p 6379:6379 redis
 | `SEARCH_CACHE_MIN_HITS` | `3` | How many times a county must ask a question before its answer is cached. |
 | `SEARCH_CACHE_TTL_SECONDS` | `21600` | How long a cached answer lives (6 h) if the county's documents don't change. |
 
+## Admin access
+
+The admin page (`/admin`) is for signed-in administrator accounts only. There is no shared admin password in the page.
+
+- **Becoming an admin:** an account is made an admin from the server, with the account's email:
+  `npm run admin:set -- someone@county.gov` (add `false` to remove admin rights, which also signs them out everywhere). On Railway: `railway run --service backend npm run admin:set -- someone@county.gov`. Every admin gets an email about it.
+- **Authenticator app (required):** admin tools need a code from an authenticator app (TOTP: Google/Microsoft Authenticator, 1Password, Authy…), not an emailed code. A new admin signs in once with the emailed code, opens `/admin`, confirms their password and scans the QR code. From then on their sign-in asks for the app's code and no code is emailed, so a hacked mailbox alone can't get into admin tools. Each code works once. The app can't be changed from the web; after a lost phone, a server operator runs `npm run admin:reset-2fa -- someone@county.gov`, which signs them out and lets them set up a new one.
+- **Signing in:** admin tools require a sign-in from the last `ADMIN_SESSION_MAX_AGE_MINUTES` (default 60); after that the page asks you to sign in again. Accounts still on a temporary password must change it first.
+- **Requests:** admin changes are only accepted from the CountyWyde frontend's origin (`FRONTEND_ORIGIN`), on top of the `SameSite=Strict` session cookie.
+- **Alerts:** every admin is emailed when someone becomes (or stops being) an admin, when an admin sets up or resets their authenticator app, and when an admin signs in from an IP address not seen for them before.
+- **Activity log:** every admin change is recorded with who, when and from which IP, and shown at the bottom of the admin page. The `admin_audit_log` table is append-only: a database trigger refuses `UPDATE`, `DELETE` and `TRUNCATE`, so even a compromised admin account or app bug can't erase entries. (The database owner can still drop the trigger; copy the log somewhere separate if you need protection from that too.)
+- **Break-glass key:** the old shared `ADMIN_KEY` is **off by default**. For server-side scripts only, set `ADMIN_KEY_ENABLED=true` with an `ADMIN_KEY` of at least 32 characters (e.g. `openssl rand -hex 32`). It is refused from browsers and every use is logged as `via: key`.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `TOTP_ENCRYPTION_KEY` | _unset_ | **Required.** 32 random bytes as hex (`openssl rand -hex 32`); encrypts authenticator-app secrets in the database. Keep it out of the database backups' reach; changing it means every admin must have their app reset. |
+| `ADMIN_SESSION_MAX_AGE_MINUTES` | `60` | How recent an admin's sign-in must be to use admin tools. |
+| `ADMIN_KEY_ENABLED` | `false` | Turn on the break-glass `X-Admin-Key` header for scripts. |
+| `ADMIN_KEY` | _unset_ | The break-glass key (32+ characters). Ignored unless `ADMIN_KEY_ENABLED=true`. |
+| `FRONTEND_ORIGIN` | _unset_ | Your public frontend URL, e.g. `https://countywyde.com`. Required in production for admin changes and search. |
+
+### Client IP addresses (rate limits, blocks, audit log)
+
+Every rate limit, IP block, audit-log entry and admin alert uses one helper, `backend/src/lib/clientIp.js`. Forwarding headers are only believed when you say a proxy is there:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `TRUST_PROXY` | `1` in production, `none` otherwise | `1`: one trusted proxy (Railway's edge) in front; use the last `X-Forwarded-For` entry. `none`: use the connection's address. |
+| `CLOUDFLARE_PROXY` | `false` | `true` when traffic comes through Cloudflare: use `CF-Connecting-IP`, but only on requests whose upstream address is a Cloudflare edge address (built-in list) or in `CLOUDFLARE_TRUSTED_PROXIES`. |
+| `CLOUDFLARE_TRUSTED_PROXIES` | _unset_ | Extra comma-separated CIDRs to treat as Cloudflare, e.g. the private address of a `cloudflared` tunnel service. |
+
+### Optional: Cloudflare Access in front of admin tools
+
+[Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/policies/access/) (Cloudflare Zero Trust, free up to 50 users) adds a Cloudflare sign-in in front of the admin tools, so attackers can't even reach the CountyWyde admin login without first passing it. The backend checks Access's signed token itself, so requests that skip Cloudflare are refused.
+
+1. Put the frontend and API domains on Cloudflare (proxied DNS, or a Cloudflare Tunnel with `cloudflared`).
+2. In Zero Trust → Access → Applications, add a self-hosted application covering **both** `https://<frontend>/admin*` and `https://<api>/admin/*`. Add a policy that allows only your admins' emails (or your identity provider group). Under the application's CORS settings, turn on **Bypass options requests to origin** (the admin page calls the API from another origin).
+3. Copy the application's **Application Audience (AUD) Tag**.
+4. Set on the backend: `CF_ACCESS_TEAM_DOMAIN=<team>.cloudflareaccess.com`, `CF_ACCESS_AUD=<tag>`, and `CLOUDFLARE_PROXY=true` (plus `CLOUDFLARE_TRUSTED_PROXIES` if you use a tunnel). Optionally `CF_ACCESS_REQUIRE_MATCHING_EMAIL=true`, so the Access sign-in must be the same email as the CountyWyde admin account.
+5. Close the side door: remove the backend's public Railway domain, or keep it and rely on step 4, which refuses `/admin/*` requests without a valid Access token. Scripts using the break-glass key then need an Access [service token](https://developers.cloudflare.com/cloudflare-one/identity/service-tokens/) too.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `CF_ACCESS_TEAM_DOMAIN` | _unset_ | Your Zero Trust team domain. Set together with `CF_ACCESS_AUD` to require Access on `/admin/*`. Setting only one refuses all admin requests (fails closed). |
+| `CF_ACCESS_AUD` | _unset_ | The Access application's AUD tag (several, comma-separated, allowed). |
+| `CF_ACCESS_REQUIRE_MATCHING_EMAIL` | `false` | Require the Access identity's email to match the admin account. |
+
 ## Public frontend URL
 
 Use the public frontend URL, not the backend API endpoint.
